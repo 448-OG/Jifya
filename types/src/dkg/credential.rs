@@ -104,7 +104,7 @@ impl Zeroize for FrostCommitmentBytes {
             value.zeroize();
         }
 
-        self.zeroize();
+        self.0.clear();
     }
 }
 

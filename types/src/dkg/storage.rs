@@ -1,12 +1,17 @@
 use bitcode::{Decode, DecodeOwned, Encode};
 
-use crate::{EphemeralClientDeviceVerifyingKey, FrostCredentialSeed, SldTld, Tai64NTimestamp};
+use crate::{
+    AsymmetricVerifyingKeyBytes, EphemeralClientDeviceVerifyingKey, FrostCredentialSeed, SldTld,
+    Tai64NTimestamp,
+};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Encode, Decode, Hash)]
 pub struct FrostRoundPackage<T> {
     pub timestamp: Tai64NTimestamp,
     pub credential_seed: FrostCredentialSeed,
     pub ecdvk: EphemeralClientDeviceVerifyingKey,
+    /// The Ed25519 key that identifies the device of `credential_seed`
+    pub device_key: AsymmetricVerifyingKeyBytes,
     pub payload: T,
 }
 

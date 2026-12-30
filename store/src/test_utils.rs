@@ -1,19 +1,11 @@
 #[cfg(test)]
 pub mod db_ops {
-    use std::{fs::DirBuilder, io::ErrorKind};
-
     pub fn frost_credentials_db_path() -> String {
         let dir_path = workspace_dir_path();
 
-        if let Err(error) = DirBuilder::new().create(&dir_path) {
-            if error.kind() == ErrorKind::AlreadyExists {
-                std::fs::remove_dir_all(&dir_path).unwrap();
-
-                frost_credentials_db_path();
-            } else {
-                panic!("{:?}", error.kind());
-            }
-        }
+        // Start every run with an empty folder, whether or not it was there before
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).unwrap();
 
         dir_path + "/FrostCredentials"
     }
