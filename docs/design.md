@@ -14,10 +14,12 @@ This project takes a different route. It uses **FROST**, a threshold signature s
 
 The bet behind this design is simple: **the phone people already carry is good enough to be one of those members.** Modern phones have secure hardware, get regular updates and are always with their owner. Add a peer-to-peer app that handles the hard parts automatically (key generation, signing rounds, recovery when someone loses a phone), and a shared treasury becomes something a group of friends can set up in five minutes by scanning each other's QR codes.
 
+**What a treasury holds.** Bitcoin is the base layer and the unit everything is measured in. On top of it, a community can hold any *Bitcoin-backed asset*: one that others issue, such as Cashu ecash, or one it issues itself on its own small network. Jifya has no list of blessed assets. It gives communities a safe way to choose, and always shows what an asset is worth in Bitcoin and who holds the Bitcoin behind it.
+
 Three ideas run through the rest of this document:
 
 1. **Two kinds of keys, kept separate.** Every *device* has an identity key that never leaves the device, and that is encrypted by its secure hardware. It answers the question "is this message really from Alice's phone?". Every *member* has a FROST share. The shares answer "has the group agreed to spend this money?". Stealing one kind of key does not give you the other.
-2. **Network-agnostic through sandboxed plugins.** The core knows nothing about any particular decentralized finance network or bank. Each network is supported by a WebAssembly plugin (`wasm32-wasip2`). The plugin parses transactions, tells the app what to show the user, and computes exactly what must be signed. The group has to approve a plugin before it can run.
+2. **Network-neutral, through sandboxed extensions.** The core knows nothing about any particular network, not even Bitcoin. Each network is supported by a WebAssembly extension (`wasm32-wasip2`). The extension says what to ask for, reads payments, fills in what the user sees, and works out exactly what must be signed. The group has to approve an extension before it can run.
 3. **No seed phrases.** If a member loses their device, a threshold of the other members can help them rebuild their share on a new device. Nobody ever writes down 24 words.
 
 The rest of the document covers how each part works, where the sharp edges are, and what we are deliberately leaving out of the first version.
@@ -28,10 +30,12 @@ The rest of the document covers how each part works, where the sharp edges are, 
 
 ### Goals
 
-- A FROST treasury library that is generic over `frost-ed25519`, `frost-secp256k1-tr` (x-only Schnorr with key tweaking), `frost-secp256k1` (plain secp256k1 Schnorr) and `frost-p256`, built on `frost-core`.
+- Support for Bitcoin and for any Bitcoin-backed asset a community chooses, or makes, without putting any of them in the core.
+- Every asset is shown with its value in Bitcoin and with who holds the Bitcoin behind it.
+- A FROST treasury library that is generic over `frost-ed25519`, `frost-secp256k1-tr` (x-only Schnorr with key tweaking), `frost-secp256k1` (plain secp256k1 Schnorr) and `frost-p256`, built on `frost-core`, with room for a post-quantum scheme later.
 - Mobile-first clients (Android, iOS) and desktop clients (Linux, macOS, Windows), all with equal rights in the network.
 - Fully peer-to-peer operation, with an optional, *untrusted* server variant for groups that want better delivery and availability.
-- Transaction parsing, display and sighash computation through group-approved `wasm32-wasip2` components.
+- Payment forms, parsing, display and sighash computation through group-approved `wasm32-wasip2` extensions.
 - Recovery without seed phrases, using the repairable threshold scheme.
 - Clear security tiers, so a book club and a company with a seven-figure reserve can use the same software with different settings.
 - ESP32 devices that join a group as full members, with their own share, network connection, screen and camera.
@@ -41,6 +45,10 @@ The rest of the document covers how each part works, where the sharp edges are, 
 
 - Custody of fiat accounts at banks that offer no API for signed instructions.
 - Anonymity at the network level. Members know each other. We protect message contents and limit metadata, but we are not trying to be Tor.
+- Assets with nothing behind them. The interface requires every asset to say how it relates to Bitcoin.
+- Guaranteeing someone else's promise. If a mint or an operator holds the Bitcoin, Jifya can't change that. It can only make it plain.
+- Creating or running a community's network. We provide the treasury, the approvals and the extension interface.
+- Networks where the group would have to be one party inside someone else's joint signature, for example in a two-party payment channel. See section 5.2.
 - Weighted thresholds (one person holding two shares) in v1. FROST allows it, but it makes the UX and the recovery rules more complicated.
 
 ---
@@ -54,11 +62,13 @@ The rest of the document covers how each part works, where the sharp edges are, 
 | **Device** | A phone, computer or embedded board running the client. In v1 a member has exactly one active device per group. |
 | **Device Identity Key (DIK)** | An Ed25519 key created on the device, encrypted at rest by a key in its secure hardware, and used to sign envelopes. |
 | **Transport key** | An X25519 key used for Noise handshakes, certified by the DIK. |
-| **Envelope** | The signed wrapper around every protocol message: DKG packages, commitments, signature shares, roster updates, plugin approvals. |
+| **Envelope** | The signed wrapper around every protocol message: DKG packages, commitments, signature shares, roster updates, extension approvals. |
 | **Roster** | The signed list mapping usernames → FROST identifiers → current device keys for a group. |
 | **Share / KeyPackage** | The member's secret signing share, plus public data. This is the only truly secret FROST material. |
 | **PublicKeyPackage** | The group verifying key and every member's verifying share. Public. |
-| **Plugin** | A `wasm32-wasip2` component that implements one of the WIT worlds in section 9. |
+| **Bitcoin-backed asset** | A unit whose issuer keeps Bitcoin and promises to redeem the unit for it at a set rate. |
+| **Reserve** | The Bitcoin kept behind an asset. |
+| **Extension** | A signed package that teaches Jifya one network. It holds a reader and a connector, each a `wasm32-wasip2` component that implements a WIT world from section 9. |
 | **Coordinator** | Whichever member runs a signing session. A role, not a privileged node. |
 
 ---
@@ -70,10 +80,10 @@ The rest of the document covers how each part works, where the sharp edges are, 
 │                         Client (any device)                       │
 │                                                                   │
 │  ┌──────────────┐   ┌─────────────────┐   ┌────────────────────┐  │
-│  │  UI (native  │◄──┤  Treasury core  ├──►│ Plugin host        │  │
+│  │  UI (native  │◄──┤  Treasury core  ├──►│ Extension host     │  │
 │  │  or Tauri)   │   │  (Rust)         │   │ (wasmtime, WASI p2)│  │
-│  └──────────────┘   │                 │   │  • tx-parser       │  │
-│                     │  • group state  │   │  • chain-connector │  │
+│  └──────────────┘   │                 │   │  • reader          │  │
+│                     │  • group state  │   │  • connector       │  │
 │                     │  • DKG / sign   │   │  • backup-provider │  │
 │                     │  • roster       │   └────────────────────┘  │
 │                     │  • policy       │                           │
@@ -104,7 +114,7 @@ Crate layout we're aiming for:
 treasury-core/          # group state machine, roster, policy, envelopes (no I/O)
 treasury-frost/         # generic FROST wrapper over frost-core ciphersuites
 treasury-transport/     # Noise sessions, mailbox protocol, peer discovery
-treasury-plugins/       # wasmtime host, WIT bindings, approval checks
+treasury-extensions/    # wasmtime host, WIT bindings, approval checks
 treasury-store/         # encrypted local storage, backup tiers
 treasury-signer/        # SignerBackend trait + software/embedded/USB impls
 treasury-ffi/           # UniFFI surface for Android/iOS
@@ -145,28 +155,47 @@ All the protocol logic (DKG state machine, signing state machine, repair) is wri
 
 Things that differ per ciphersuite and need a small trait of our own on top of `Ciphersuite`:
 
-- **Key tweaking.** Some decentralized finance networks require the group key to be tweaked (for example with a commitment to alternative spending scripts), and that tweak has to be applied consistently at signing time. `frost-secp256k1-tr` handles this, but our signing API must carry an optional tweak input (such as a script merkle root) through to it.
+- **Key tweaking.** Some networks require the group key to be tweaked, for example with a commitment to alternative spending scripts, and the same tweak has to be applied when signing. `frost-secp256k1-tr` does this for Bitcoin's own Taproot rules, starting from a script merkle root. A network based on Bitcoin may use the same construction with its own hash tag, and that helper would give the wrong key there. Our signing API therefore takes the finished 32-byte tweak from the extension and applies it, including the x-only parity rules.
 - **Verifying-key encoding expected by the network** (x-only 32 bytes for the `-tr` suite, compressed SEC1 for other secp256k1 and P-256 uses, 32-byte Edwards point for Ed25519).
-- **Address derivation.** This belongs to the network plugin, not to the core. The core only exports the encoded key.
+- **Address derivation.** This belongs to the extension, not to the core. The core only exports the encoded key.
 
 ### 5.2 Which ciphersuite reaches which network
 
-This table is the honest version of "manage anything":
+This table is the honest version of "works with anything":
 
-| Ciphersuite | Signature produced | Works natively with | Doesn't work natively with |
+| Ciphersuite | Signature produced | Works directly with | Doesn't work directly with |
 |---|---|---|---|
-| `frost-ed25519` | Standard Ed25519 (RFC 8032 compatible) | Decentralized finance networks whose accounts verify plain Ed25519 | Networks that expect hierarchical (HD) key derivation from one master key (FROST keys are not HD-derived) |
-| `frost-secp256k1-tr` | x-only Schnorr over secp256k1, with key tweaking | Decentralized finance networks whose scripts verify this x-only Schnorr variant | Account or output types that accept only ECDSA |
-| `frost-secp256k1` | Schnorr over secp256k1 with the RFC 9591 hash, **not** the x-only variant | Smart-contract accounts that verify it; custom protocols | Networks that need the x-only variant (use `-tr`); ECDSA-only accounts |
-| `frost-p256` | Schnorr over P-256 | Custom verifiers, some enterprise PKI uses | Anything that expects ECDSA P-256 (WebAuthn, passkeys, most HSM-backed systems) |
+| `frost-secp256k1-tr` | x-only Schnorr over secp256k1 (BIP 340), with key tweaking | Bitcoin Taproot, Cashu ecash locked to a key (NUT-11), and any other network that checks BIP 340 signatures | Accounts or outputs that accept only ECDSA |
+| `frost-secp256k1` | Schnorr over secp256k1 with the RFC 9591 hash, **not** BIP 340 | Smart contract accounts written to check it; custom protocols | Networks that need BIP 340 (use `-tr`); ECDSA-only accounts |
+| `frost-ed25519` | Standard Ed25519 (RFC 8032 compatible) | Networks whose accounts check plain Ed25519, including a community's own | Networks that expect hierarchical (HD) keys derived from one master key |
+| `frost-p256` | Schnorr over P-256 | Systems where we control the verifier: custodians, internal approvals, enterprise integrations | Anything that expects ECDSA P-256: WebAuthn, passkeys, most HSM-backed systems, and the P-256 checks built into some smart contract chains |
 
-Takeaways:
+FROST makes **Schnorr** signatures. Using the same curve isn't enough: "secp256k1" and "P-256" on a network's feature list usually mean ECDSA, which needs different threshold protocols that Jifya doesn't include.
 
-- For networks that verify the x-only Schnorr variant, the ciphersuite is `frost-secp256k1-tr`, not `frost-secp256k1`. The two produce different signatures. We support both, but a network plugin must refuse a group with the wrong suite.
-- For decentralized finance networks whose ordinary accounts verify only ECDSA, the route is a **smart-contract account**. The contract verifies the Schnorr signature, either with a known trick that reuses the network's built-in signature-recovery function to check a secp256k1 Schnorr signature cheaply, or through an account-abstraction validator. That is a plugin plus a one-time contract deployment, not a core change.
-- `frost-p256` is mostly useful for non-blockchain systems where we control the verifier: signed payment instructions to a custodian, internal approvals, or enterprise integrations.
+**Does a network fit?** We don't keep a list of supported networks. We check these questions instead, and so can a community that is choosing or designing one:
 
-A group is created for one ciphersuite. A treasury that holds assets on two networks with different signature schemes is two groups with the same roster. The UI shows them as one treasury.
+| How the network lets you move money | Fit |
+|---|---|
+| It checks a BIP 340 signature by one key | Direct. Bitcoin and Cashu's locked ecash both work this way |
+| It checks one of the other signatures in the table above | Direct, with that ciphersuite |
+| Every coin or note has its own key | Possible. Each key has to be derived from the group key |
+| It accepts only ECDSA | Not directly. If it has smart contracts, a contract can check the group's Schnorr signature |
+| The owner must sign *jointly* with someone else | Not with FROST alone. Putting a group inside another joint signature needs a nested scheme such as Iceberg (ePrint 2026/1757), which is new research |
+
+For a community that designs its own network, the simplest choice is to accept a BIP 340 signature from the group key. It then shares a key setup with Bitcoin.
+
+**Who holds the Bitcoin.** Threshold signing controls who can *ask* a network to move an asset. It doesn't change who can move the Bitcoin behind it. Every extension has to declare one of `only-the-group`, `federation`, `mint` or `operator`. The app shows it when the group approves the extension and on every payment screen. For curated extensions, reviewers check that the declaration is true.
+
+**One key setup, separate keys.** A group key belongs to one ciphersuite. Networks that share a ciphersuite can share a key setup, but they must not share a key. Otherwise a bad Cashu extension could hand the group a "message" that is really the hash of a Bitcoin transaction. So each network gets its own key:
+
+```
+network_tweak = H("jifya/v1/network-key", group_key, network_id)
+network_key   = group_key + network_tweak * G
+```
+
+Extensions only ever see `network_key`, and the core adds `network_tweak` to every signature it makes for them. All four ciphersuites hash the public key into the signature, so a signature made for one network key isn't valid under another. The tweak uses the network's id and not the extension's hash, so updating an extension doesn't move the money. This derivation needs a cryptographer's review before anyone relies on it.
+
+A treasury that uses networks with different ciphersuites has one group per ciphersuite, all with the same members. The UI shows them as one treasury.
 
 ### 5.3 Identifiers and usernames
 
@@ -191,10 +220,27 @@ Username canonicalization (NFKC, lowercase, a restricted character set) happens 
 **A note on "making the username part of the signed message".** The message that FROST signs has to be *exactly* the bytes the network will verify, such as the network's transaction signing hash or serialized message. Add anything to it and the network rejects the signature. So the username binding is done in three other places, which together give the property we want:
 
 1. In the FROST math itself, through the identifier, as described above.
-2. In the **signing session transcript**. Every round-1 and round-2 envelope signs over `(group_id, session_id, username, identifier, sighash, plugin_hash, proposal_hash)`, so a member's approval is recorded against a specific username and transaction.
+2. In the **signing session transcript**. Every round-1 and round-2 envelope signs over `(group_id, session_id, username, identifier, sighash, extension_hash, proposal_hash)`, so a member's approval is recorded against a specific username and transaction.
 3. In the **roster**, which every member signs at the end of DKG and which maps username → identifier → device key.
 
 Result: an attacker with a stolen device key can send envelopes that look like they came from Alice. But without Alice's signing share they cannot produce a valid share, and without `t` shares they cannot produce a group signature. The device key gives you a voice in the conversation, not a vote.
+
+### 5.4 Post-quantum signatures
+
+Schnorr signatures on elliptic curves, FROST included, can be broken by a large enough quantum computer. Where things stand in December 2026:
+
+- Bitcoin hasn't adopted a post-quantum signature. BIP 360 (Pay-to-Merkle-Root) is a draft. It removes the exposed public key from Taproot-style outputs, but it doesn't choose a signature scheme.
+- Several schemes are being discussed, both lattice-based (ML-DSA) and hash-based.
+- Threshold ML-DSA is recent. The first practical scheme supports up to 6 parties (ePrint 2026/013), and newer work aims for larger groups (ePrint 2025/1163). Hash-based signatures are much harder to split between people, so Bitcoin's choice matters a lot to us.
+
+What this means for the design:
+
+1. **FROST shares can't be converted.** A new scheme needs a new key setup, followed by a migration (section 8.1). The migration wizard is our upgrade path, not an extra.
+2. **Nothing outside `treasury-frost` may assume FROST.** `AnyGroup` is the boundary. A post-quantum scheme becomes a new variant with its own rounds and messages, so the number of rounds and the message sizes mustn't be fixed anywhere else.
+3. **Every message is tagged** with its suite, so old and new keys can exist side by side while a group moves.
+4. **Extensions name the scheme they need.** A new scheme is a new `scheme` value and a new version of the interface. Old extensions keep working.
+5. **Limits may shrink.** Group size limits belong to the ciphersuite, not to the app. The 1,000-member limit is for FROST.
+6. **The rest needs replacing too.** Device keys (Ed25519) and message encryption (X25519) have the same weakness. Encryption is the more urgent one, because someone can record round 2 packages today and open them later, so a hybrid post-quantum HPKE should come before post-quantum signing.
 
 ---
 
@@ -236,7 +282,7 @@ pub struct Envelope {
     pub session_id: Option<SessionId>,
     pub sender_username: Username,
     pub sender_identifier: Vec<u8>, // serialized Identifier<C>
-    pub kind: EnvelopeKind,         // Dkg1, Dkg2, Commit, SigShare, Proposal, Roster, PluginApproval, Repair...
+    pub kind: EnvelopeKind,         // Dkg1, Dkg2, Commit, SigShare, Proposal, Roster, ExtensionApproval, Repair...
     pub seq: u64,                   // per-sender, per-group monotonic counter
     pub body: Vec<u8>,              // canonical encoding (postcard or CBOR deterministic)
     pub dik_alg: DikAlg,
@@ -277,7 +323,7 @@ A device rotation does **not** give Bob his share back. That's a separate step (
 
 ### 7.1 Creating a group
 
-The initiator chooses a ciphersuite (usually picked for them by the network plugin), `t`, `n`, the policy tier (section 12) and the initial plugin set. They then invite members.
+The initiator chooses a ciphersuite (usually picked for them by the network extension), `t`, `n`, the policy tier (section 12) and the initial extension set. They then invite members.
 
 ### 7.2 Invites and deep links
 
@@ -321,14 +367,14 @@ The flow on a phone:
 2. When all `n` have joined and been verified, any member can tap Start. Each phone does its part when it can. On Android the work runs in a **foreground service** with a visible notification. On iOS it runs while the app is open, or as a continued processing task on iOS 26 and later (see section 13.3).
 3. Part 1 → echo → part 2 → part 3 run without any more taps. Each phone saves its state after every step, encrypted, and carries on when the next messages arrive.
 4. Every member displays the resulting group key fingerprint as a short word list and an identicon. Members compare these visually, which catches DKG-layer bugs and attacks that the echo round somehow missed.
-5. Every member signs the final **roster** (usernames, identifiers, DIKs, the `PublicKeyPackage` hash, policy, approved plugin hashes). The group becomes ACTIVE only when all `n` roster signatures are present.
+5. Every member signs the final **roster** (usernames, identifiers, DIKs, the `PublicKeyPackage` hash, policy, approved extension hashes). The group becomes ACTIVE only when all `n` roster signatures are present.
 
 There is no automatic timeout. The app shows who the group is waiting for, and members can cancel. A cancelled setup, or one that fails a check, starts again from part 1 with fresh randomness. Its old state is deleted and never reused.
 
 ### 7.4 Signing
 
 ```
-Proposal ──► each member independently parses & computes sighash via plugin
+Proposal ──► each member independently parses & computes sighash vian extension
          ──► member approves (biometric) ──► round 1 commitment
          ──► coordinator builds SigningPackage once t commitments are in
          ──► round 2 signature shares ──► aggregate ──► verify ──► broadcast via connector
@@ -336,8 +382,8 @@ Proposal ──► each member independently parses & computes sighash via plugi
 
 The key steps in more detail:
 
-1. **Proposal.** Any member creates a proposal: the raw unsigned transaction (or a partially signed transaction format), the network plugin id and hash, plus any context the parser needs. On some networks, for example, the signing hash commits to the amount and locking script of every input being spent, so that previous-output data must be included.
-2. **Independent verification.** *Every* approving device runs the approved parser plugin on the raw transaction itself. It renders the UI from the parser's output and computes the sighash locally. A device never trusts a sighash computed by the proposer or coordinator. This is the most important rule in the signing design: **what you see is computed from the same bytes as what you sign, on your own device.**
+1. **Proposal.** Any member creates a proposal: the raw unsigned transaction (or a partially signed transaction format), the network extension id and hash, plus any context the reader needs. On some networks, for example, the signing hash commits to the amount and locking script of every input being spent, so that previous-output data must be included.
+2. **Independent verification.** *Every* approving device runs the approved reader on the raw transaction itself. It renders the UI from the reader's output and computes the sighash locally. A device never trusts a sighash computed by the proposer or coordinator. This is the most important rule in the signing design: **what you see is computed from the same bytes as what you sign, on your own device.**
 3. **Approval.** The member reviews the screen and confirms with biometrics or a PIN. That unlocks the hardware-wrapped share (section 10.1).
 4. **Round 1.** The device generates nonces and commitments (`round1::commit`). It holds the nonces **in memory only**, bound to this session id, and never writes them to disk. If the app is killed, the commitment is abandoned and a new one is made. Nonce reuse is the one way to lose a share through signing, and we design so it cannot happen, even at the cost of extra round trips.
 5. **Coordination.** The proposer is the default coordinator, but any member can take over. Once `t` commitments arrive, the coordinator builds the `SigningPackage` and sends it out. Before signing, each signer checks that the package's message equals *its own* locally computed sighash and that the commitment set includes its own commitment unchanged.
@@ -371,87 +417,238 @@ Recommendation: migration for every roster change in v1. Offer refresh as an opt
 
 ---
 
-## 9. Plugins (`wasm32-wasip2`)
+## 9. Extensions (`wasm32-wasip2`)
 
 ### 9.1 Why components
 
-`wasm32-wasip2` and the component model give us typed interfaces (WIT), capability-based sandboxing and one binary that runs on every desktop and mobile host. A plugin gets only the imports the host chooses to link, which is exactly the property we want for code that sits between a user and their money.
+Building networks into the core would mean a new release of the most sensitive code every time a network changes. Extensions keep those changes out of it.
 
-Host runtime: **wasmtime**, with fuel metering and memory limits per call. On iOS, JIT is not allowed for App Store apps, so we run wasmtime's Pulley interpreter, or precompile components ahead of time when we ship them. Either way, plan for interpreted performance on iOS: parsers are small, so this is fine.
+`wasm32-wasip2` and the component model give us typed interfaces (WIT), capability-based sandboxing and one binary that runs on every desktop and mobile host. An extension gets only the imports the host chooses to link, which is exactly the property we want for code that sits between a user and their money.
 
-### 9.2 Plugin worlds
+Host runtime: **wasmtime**, with fuel metering and memory limits per call. On iOS, JIT is not allowed for App Store apps, so we run wasmtime's Pulley interpreter. Plan for interpreted performance on iOS: readers are small, so this is fine.
 
-There are three worlds, with deliberately different capabilities:
+One trap: components built with a language's standard library often import WASI interfaces such as clocks and files, even if they never use them. The host links those to versions that always fail for a reader, and the review of a curated extension checks that nothing depends on them.
+
+### 9.2 The interface
+
+There are three worlds, with deliberately different capabilities. A network extension is a `network-reader` plus a `network-connector`. A `backup-provider` is separate and has nothing to do with networks.
+
+This definition has been checked with `wasm-tools`. No extension has been built against it yet.
 
 ```wit
-package treasury:plugin@0.1.0;
+package jifya:extension@0.1.0;
 
 interface types {
-  record asset { chain: string, id: string, symbol: string, decimals: u8 }
-  record amount { asset: asset, value: string }      // decimal string, no floats
-  variant ui-element {
-    heading(string),
-    field(tuple<string, string>),                    // label, value
-    amount(amount),
-    address(tuple<string, string>),                  // label, encoded address
-    warning(string),
-    danger(string),                                  // red, requires extra confirmation
-    raw-hex(tuple<string, list<u8>>),                // collapsible
-    group(tuple<string, list<ui-element>>),
+  /// The kinds of signature a group key can make. A post-quantum kind would be
+  /// added here in a new version of the interface.
+  enum scheme { secp256k1-bip340, secp256k1-rfc9591, ed25519, p256 }
+
+  /// Who can move or lose the Bitcoin behind this balance.
+  enum holder { only-the-group, federation, mint, operator }
+
+  /// What one unit is worth in sats, as a decimal string. No floats.
+  variant bitcoin-value {
+    is-bitcoin,
+    fixed-by-issuer(string),                           // "1" for ecash counted in sats
+    agreed-by-group,                                   // the core reads the rate from the roster
   }
-  record parsed-tx {
+
+  record asset { network: string, id: string, symbol: string, decimals: u8, value: bitcoin-value }
+  record amount { asset: asset, value: string }        // decimal string, no floats
+
+  record network-info {
+    id: string,                                        // for example "bitcoin" or "cashu"
+    name: string,
+    schemes: list<scheme>,
+    assets: list<asset>,
+    holder: holder,
+    holder-note: string,                               // shown before the group agrees
+  }
+
+  record backing-report {
+    issued: string,                                    // in units of the asset
+    reserve-sats: string,
+    evidence: string,                                  // where anyone can check it
+  }
+
+  /// One line of a screen. The app draws it, the extension only fills it in.
+  variant ui-element {
+    section(string),
+    field(tuple<string, string>),                      // label, value
+    amount(amount),
+    address(tuple<string, string>),                    // label, address or invoice
+    warning(string),
+    danger(string),                                    // red, needs a second confirmation
+    raw-hex(tuple<string, list<u8>>),                  // hidden until opened
+  }
+
+  /// One box of the "New payment" form.
+  variant field-kind { text, amount(list<asset>), address, invoice, choice(list<string>) }
+  record form-field { id: string, label: string, kind: field-kind, required: bool }
+  record form-value { id: string, value: string }
+
+  record sign-request {
+    scheme: scheme,
+    message: list<u8>,                                 // exactly what the network will check
+    tweak: option<list<u8>>,                           // extra key tweak, such as Taproot's
+  }
+
+  record parsed-payment {
     summary: list<ui-element>,
     details: list<ui-element>,
-    sighashes: list<list<u8>>,                       // what FROST must sign, one per input if needed
+    to-sign: list<sign-request>,
     risk-flags: list<string>,
   }
 }
 
-/// Pure: no network, no clock, no filesystem, no randomness.
-world tx-parser {
-  use types.{parsed-tx};
-  export parse: func(raw: list<u8>, context: list<u8>, group-key: list<u8>) -> result<parsed-tx, string>;
-  export finalize: func(raw: list<u8>, signatures: list<list<u8>>) -> result<list<u8>, string>;
-  export derive-address: func(group-key: list<u8>, params: list<u8>) -> result<string, string>;
+/// Runs on every approving device. Gets no network, clock, files or randomness.
+interface reader {
+  use types.{network-info, form-field, form-value, parsed-payment};
+
+  info: func() -> network-info;
+  derive-address: func(group-key: list<u8>, params: list<u8>) -> result<string, string>;
+  payment-form: func() -> list<form-field>;
+  /// Only the member who asks for the payment runs this. The app passes in any
+  /// randomness that the network needs.
+  build: func(values: list<form-value>, context: list<u8>, group-key: list<u8>, entropy: list<u8>) -> result<list<u8>, string>;
+  parse: func(raw: list<u8>, context: list<u8>, group-key: list<u8>) -> result<parsed-payment, string>;
+  finalize: func(raw: list<u8>, signatures: list<list<u8>>) -> result<list<u8>, string>;
 }
 
-/// Talks to the outside world. Never sees shares or the approval flow.
-world chain-connector {
+/// Talks to the outside world. Never sees key shares or the approval screens.
+interface connector {
+  use types.{amount, backing-report};
+
+  balances: func(address: string) -> result<list<amount>, string>;
+  /// Whatever the reader needs, such as the coins being spent or a mint's keys.
+  fetch-context: func(request: list<u8>) -> result<list<u8>, string>;
+  submit: func(finished: list<u8>) -> result<string, string>;
+  status: func(id: string) -> result<string, string>;
+  /// How much of an asset has been handed out and how much Bitcoin is behind it.
+  /// Returns none when the network has no way to check.
+  backing: func(asset-id: string) -> result<option<backing-report>, string>;
+}
+
+/// Stores blobs that the app has already encrypted.
+interface backup {
+  put: func(key: string, blob: list<u8>) -> result<_, string>;
+  get: func(key: string) -> result<list<u8>, string>;
+}
+
+world network-reader {
+  export reader;
+}
+
+world network-connector {
   import wasi:http/outgoing-handler@0.2.0;
-  export balances: func(address: string) -> result<list<types.amount>, string>;
-  export fetch-context: func(raw: list<u8>) -> result<list<u8>, string>;   // e.g. previous outputs being spent
-  export broadcast: func(signed: list<u8>) -> result<string, string>;
+  export connector;
 }
 
-/// Stores and fetches opaque, already-encrypted blobs.
 world backup-provider {
   import wasi:http/outgoing-handler@0.2.0;
-  export put: func(key: string, blob: list<u8>) -> result<_, string>;
-  export get: func(key: string) -> result<list<u8>, string>;
+  export backup;
 }
 ```
 
 Design notes:
 
-- **The parser is pure and deterministic.** It runs on every approver's device, and all of them must agree on the sighash. No WASI imports are linked except perhaps `wasi:random` stubbed to fail. If two devices compute different sighashes from the same bytes, signing aborts loudly.
-- **Parser and connector are separate on purpose.** The connector can lie about balances or fee rates, but it can't change what you see or what you sign. The worst it can do is refuse to broadcast or feed the parser bad context. On networks whose signing hash commits to the inputs being spent, bad context makes the signature invalid, so the transaction fails rather than doing something you didn't approve.
-- **The UI is declarative data, not HTML.** Plugins return a small set of `ui-element`s that each client renders natively. That keeps plugins from drawing fake "Approve" buttons or hiding text with CSS. `danger` elements force a second confirmation.
+- **The reader is pure and deterministic.** It runs on every approver's device, and all of them must agree on what to sign. If two devices get different answers from the same bytes, signing aborts loudly.
+- **Reader and connector are separate on purpose.** The connector can lie about balances or fee rates, but it can't change what you see or what you sign. The worst it can do is refuse to submit a payment, or feed the reader bad context. On networks whose signing hash commits to the inputs being spent, bad context makes the signature invalid, so the payment fails rather than doing something you didn't approve. Where a network doesn't have that property, the extension must show a warning.
+- **The UI is declarative data, not HTML.** Extensions return `ui-element`s and `form-field`s that each client renders natively. That keeps them from drawing fake "Approve" buttons or hiding text. `danger` elements force a second confirmation. WIT has no recursive types, so a screen is a flat list and `section` starts a new part of it.
+- **The core draws the important lines itself.** The network's name, who holds the Bitcoin, the value in Bitcoin, and which members have approved never come from the reader's output for a payment.
+- **Every asset has a value in Bitcoin.** There's no option for "none", so an asset that isn't tied to Bitcoin can't be described. See section 9.5.
+- **`build` is only a convenience.** One member runs it to create the payment. Everyone else checks the result with `parse`, so a mistake or a trick in `build` shows up on every other screen.
+- **The core checks every `sign-request`.** The scheme has to be one that the extension declared and the group approved. The core then adds the network tweak from section 5.2.
 - **Backup providers only ever see ciphertext.** The host encrypts before calling `put` (section 10).
 
 ### 9.3 Gating and approval
 
-A plugin is identified by `blake3(component_bytes)`. A group's roster lists approved plugin hashes per world. A plugin runs inside a group only if its hash is in that list.
+An extension is identified by the BLAKE3 hash of its package, which covers both components. A group's roster lists the approved hashes, the network id each one may act for, and what it declared about its value in Bitcoin and who holds it. An extension runs inside a group only if its hash is in that list.
 
-- **Curated plugins** are signed by the project's release key. The roster can approve them with the normal policy (for example `t` member signatures).
-- **Community or custom plugins** need **all `n` members** to sign a `PluginApproval` envelope naming the exact hash, as you specified. The client shows the source URL, the reproducible-build attestation if one exists, and a clear "this is unaudited code" warning.
-- Updating a plugin means a new hash, so a new approval. Groups can pin versions forever.
-- Optionally, approval can be signed by the **group key itself** (a FROST signature over the plugin hash). That gives a single compact proof which a server variant or a hardware signer can check without knowing the roster.
+- **Curated extensions** are signed by the project's release key. The roster can approve them with the normal policy (for example `t` member signatures).
+- **Community or custom extensions** need **all `n` members** to sign an `ExtensionApproval` envelope naming the exact hash. The client shows the source URL, the reproducible-build attestation if one exists, and a clear "nobody has checked this code" warning.
+- Updating an extension means a new hash, so a new approval. Groups can pin versions forever. A changed answer about value, or about who holds the Bitcoin, is shown as a warning.
+- Two approved extensions can't act for the same network id at once.
+- Optionally, approval can be signed by the **group key itself** (a FROST signature over the extension hash). That gives a single compact proof which a server variant or a hardware signer can check without knowing the roster.
 
 ### 9.4 What about small devices?
 
-An ESP32 can't run wasmtime comfortably, and it shouldn't have to. An ESP32 member has a parser built into its firmware for the networks it supports, starting with Bitcoin. It reads the raw transaction, works out the sighash and shows the result on its own screen, just as a phone does. It never signs a hash that another member worked out.
+An ESP32 can't run wasmtime comfortably, and it shouldn't have to. An ESP32 member has readers built into its firmware for the networks it supports, starting with Bitcoin. It reads the raw payment, works out what to sign and shows the result on its own screen, just as a phone does. It never signs a hash that another member worked out, and it refuses payments for networks it doesn't know.
 
-For devices that can only sign, the phone or desktop runs the parser and sends a **compact summary** alongside the sighash: destination, amount, fee. This is weaker, because the device has to trust the summary. Ledger and Trezor parse on the device for the same reason.
+The firmware readers should come from the same Rust code as the extensions, compiled in instead of loaded. Test vectors shared by both make sure they always agree.
+
+Groups that use other networks need enough phone members to reach the threshold without their ESP32s. The app should warn about this before it turns on a network that some members can't read.
+
+For devices that can only sign, the phone or desktop runs the reader and sends a **compact summary** alongside the hash: destination, amount, fee. This is weaker, because the device has to trust the summary. Ledger and Trezor parse on the device for the same reason.
+
+### 9.5 Value, backing and a community's own asset
+
+**Value in Bitcoin.** Every amount on screen is shown twice: in the asset's own unit, and in Bitcoin. Where the second number comes from depends on the asset:
+
+| | Who sets the rate | Example |
+|---|---|---|
+| `is-bitcoin` | Nobody. It is Bitcoin | 0.0125 BTC |
+| `fixed-by-issuer` | Whoever issues it | Cashu ecash in sats: 1 unit = 1 sat, so 100,000,000 units = 1 BTC |
+| `agreed-by-group` | The members, by approving it | Soko: 1 unit = 100 sats, so 1,000,000 units = 1 BTC |
+
+Members can't change the rate of an asset that someone else issues. Agreeing that 1 sat of ecash is "worth" 2 sats doesn't make the mint pay out twice as much.
+
+An agreed rate is stored in the roster as a whole number of sats for a whole number of units, and changing it takes the same approvals as a payment. Conversions round down, and the exact amount in the asset's own unit is always the one that is signed. If a payment was already waiting when the rate changed, members have to look at it and approve it again.
+
+**Backing.** The rate is a promise. The reserve is what makes it true. When the connector can report both, the app shows them side by side:
+
+```
+backed = reserve_sats / (issued * sats_per_unit)
+```
+
+Below 100% the app warns before every payment. When the connector returns `none`, the app says that nobody can check the backing, and doesn't show a green tick. A connector can lie about this, so an extension should point to evidence that members can check for themselves.
+
+**A community's own network.** A community can run its own small network and use its Jifya treasury as the reserve:
+
+```
+Bitcoin held by the group key          (the reserve)
+        │
+        │  enough members approve
+        ▼
+units issued on the community's network, at the agreed rate
+```
+
+What the community has to provide:
+
+1. **A network that accepts the group's signature** (section 5.2). It can be as simple as a shared ledger or its own ecash mint.
+2. **An extension** with a reader and a connector for it.
+3. **Rules for issuing.** New units should need a signature from the group key, and the network should refuse to issue without one. If a server can create units by itself, the server is the real issuer, whatever the group approves.
+4. **A way to redeem.** Handing units back releases Bitcoin from the reserve, again with the group's approval.
+
+What to be careful about:
+
+- **Enough members can take the reserve.** The people who hold units may not all be members of the treasury group. They are trusting it, just as a group trusts a mint.
+- **The reserve key and the issuing key are different network keys** (section 5.2), so the community network's extension can't spend the reserve.
+- **The law.** Issuing something that others hold as money may be regulated. A community should get local advice before it does this in public.
+
+### 9.6 Networks that need shared state
+
+On-chain Bitcoin is easy in one way: the group key is enough to find and spend the money. Ecash isn't like that. A Cashu token is a piece of data, and if the group loses the data, it loses the money, key or no key.
+
+So extensions like Cashu need a small shared notebook that every member keeps a copy of:
+
+- The core stores it, encrypted, and sends changes as signed envelopes. The extension only decides what goes in it.
+- Ecash must be **locked to the network key** from the moment it's created. If it isn't, whoever holds the data can spend it alone.
+- When ecash is spent, the group's signature must cover the **outputs** as well as the inputs (`SIG_ALL` in NUT-11). Otherwise the member who sends the payment could swap in their own.
+- A payment isn't finished until enough members have saved the new state.
+- `backup-provider` matters more here, because key share repair doesn't bring back lost ecash.
+
+The interface above doesn't cover this yet. We should add it when we build the Cashu extension, and not before, so that it fits a real case.
+
+### 9.7 Getting extensions onto phones
+
+App stores limit apps that download code. Apple's guideline 2.5.2 rules out downloading or running code that adds or changes features. So:
+
+- On **iPhone**, curated extensions ship inside the app and are updated with it. The group still decides which ones to turn on. Community extensions aren't available there.
+- On **Android**, the Google Play version should do the same until its rules on interpreted code have been checked. A version installed from outside the store can load community extensions.
+- On **desktop**, both kinds can be loaded.
+
+A group can only use a community extension if enough of its members are on devices that can load it.
 
 ---
 
@@ -464,7 +661,7 @@ This is the area most likely to be misunderstood, so here it is spelled out:
 | Item | Secret? | Notes |
 |---|---|---|
 | `PublicKeyPackage` (group key + all verifying shares) | No | Back up anywhere. Losing it is an inconvenience: any member can resend it. |
-| Roster, policy, plugin approvals | No (but integrity matters) | Signed. Back up anywhere. |
+| Roster, policy, extension approvals | No (but integrity matters) | Signed. Back up anywhere. |
 | Device Identity Key | Yes | Encrypted at rest by secure hardware. Never backed up, by design. |
 | Transport key | Yes, low value | Regenerated freely. |
 | **`KeyPackage` / signing share** | **Yes** | The only thing that can approve spending. |
@@ -492,7 +689,7 @@ Restore on a new phone of the same platform family brings the share back with no
 
 **Tier 2: no share backup, repair from the group (default).** Nothing secret leaves the device. Losing the device means repairing the share with help from `t` other members (section 10.3). This gives the "no seed phrase" experience without making any cloud provider a single point of failure.
 
-**Tier 3: custom backup provider (critical ops).** Through a `backup-provider` plugin: a company S3 bucket, a self-hosted server, an HSM, a safe-deposit USB key. The share is encrypted under a key derived from a separate backup secret, for example a hardware key or a passphrase held by the organization's security team. The plugin never sees plaintext.
+**Tier 3: custom backup provider (critical ops).** Through a `backup-provider` extension: a company S3 bucket, a self-hosted server, an HSM, a safe-deposit USB key. The share is encrypted under a key derived from a separate backup secret, for example a hardware key or a passphrase held by the organization's security team. The extension never sees plaintext.
 
 ### 10.3 Recovery without a seed phrase: share repair
 
@@ -564,7 +761,7 @@ Groups choose one tier. It sets defaults across the system:
 | Device requirements | Any, software allowed | Hardware-backed DIK (TEE+) | Attested StrongBox / Secure Enclave / TPM / dedicated signer |
 | Share backup | Tier 1 allowed for all | Tier 1 for at most `t-1` members | Tier 2 or 3 only |
 | Device rotation | `t` approvals, no cooldown | `t` approvals, 24h cooldown | `n-1` approvals, 72h cooldown |
-| Plugins | Curated | Curated | Curated, pinned versions |
+| Extensions | Curated | Curated | Curated, pinned versions |
 | Large-tx delay | none | optional | required above limit |
 | Recommended `t`/`n` | 2/4 | 3/5 | 4/7 or higher |
 
@@ -644,7 +841,7 @@ Some groups want an always-on node. The server variant is the same core in headl
 
 - **Mailbox relay + push relay** (section 11): sees only ciphertext.
 - **Coordinator**: assembles signing packages and retries with different subsets. It needs no share, and every signer checks its output independently.
-- **Network watcher**: runs connector plugins, alerts on incoming funds and confirmations.
+- **Network watcher**: runs connectors, alerts on incoming funds and confirmations.
 - **Optional member**: a server *can* hold a share, as a policy bot that automatically co-signs payments within rules. That makes it a real participant with real risk, and it is opt-in per group, never the default.
 
 A server is never needed for safety. If it disappears, members fall back to direct peer-to-peer messaging and nobody loses funds. If it's malicious, the worst it can do is drop messages or leak metadata.
@@ -662,8 +859,9 @@ Licensing note: if the server variant ever embeds AGPL code (for example libsign
 | `t-1` member shares | No | — | That's the threshold |
 | `t` member shares | **Yes** | Anything | Choose `t` wisely; Critical tier hardware; delays for large txs |
 | `t` cloud accounts of Tier-1 members | **Yes** | Restore shares | Cap Tier-1 members at `t-1` (Standard+) |
-| A malicious parser plugin | Possibly | Show one tx, sign another | All-`n` approval for custom plugins; hash pinning; independent parsing; sighash cross-check between devices |
-| A malicious connector plugin | No | Lie about balances, censor broadcast | Separated from parser; multiple connectors |
+| A malicious reader | Possibly, on its own network | Show one payment, sign another | All-`n` approval for custom extensions; hash pinning; independent parsing; cross-check between devices; separate key per network |
+| A malicious connector | No | Lie about balances, block payments | Separated from the reader; multiple connectors |
+| Whoever holds the Bitcoin behind an asset | **Yes, for that asset** | Lose, freeze or take the Bitcoin; issue more than it backs | Nothing in Jifya can stop it. Show who holds the Bitcoin and how much is there; suggest spending limits per asset; keep savings in Bitcoin |
 | A malicious coordinator / server | No | Delay, drop, leak metadata | Signers verify `SigningPackage` locally; any member can coordinate |
 | Social engineering of device rotation | Possibly, over time | Get a fake "Bob" approved, then repaired | Out-of-band verification, cooldown + veto, `n-1` approvals in Critical |
 | Network attacker | No | Observe traffic timing | Noise encryption; relays see only ciphertext |
@@ -674,9 +872,9 @@ Licensing note: if the server variant ever embeds AGPL code (for example libsign
 ## 17. Roadmap
 
 **Phase 1: core**
-- Generic `treasury-frost` over all four ciphersuites, with `AnyGroup` dispatch.
+- `frost-secp256k1-tr` next to the existing `frost-ed25519`, with `AnyGroup` dispatch. The other two suites follow when a network needs them.
 - Envelope format, roster, DKG with echo broadcast, signing with independent verification.
-- Desktop client, Noise over libp2p, a single built-in parser for one decentralized finance network (using `frost-secp256k1-tr`), compiled as a component to prove the plugin interface.
+- Desktop client, Noise over libp2p, and the extension host with **Bitcoin** as the first extension.
 
 **Phase 2: mobile**
 - Android and iOS clients via UniFFI. StrongBox / Secure Enclave DIKs. Foreground protocol runs.
@@ -684,12 +882,14 @@ Licensing note: if the server variant ever embeds AGPL code (for example libsign
 - Device rotation and share repair.
 
 **Phase 3: networks and backups**
-- Plugin approval flow. Parsers for Ed25519-based decentralized finance networks. Smart-contract account plugin (secp256k1 Schnorr verifier contract) for ECDSA-only networks.
+- Extension approval flow and per-network keys. **Cashu** as the second extension, as the example of a Bitcoin-backed asset, including shared state (section 9.6).
+- Agreed rates and backing reports (section 9.5), with a sample extension and a guide for communities that want to make their own asset.
 - Tier 1 and Tier 3 backups via `backup-provider`.
 - Migration wizard.
 
 **Phase 4: hardware and scale**
-- ESP32 member firmware: Wi-Fi, QR verification by camera and screen, DKG, signing and a built-in Bitcoin parser.
+- ESP32 member firmware: Wi-Fi, QR verification by camera and screen, DKG, signing and a built-in Bitcoin reader.
+- Hybrid post-quantum encryption for DKG messages, and a post-quantum ciphersuite once Bitcoin has chosen a signature.
 - Share refresh. ROAST-style coordination for large groups. MLS for async messaging.
 
 ---
@@ -698,7 +898,10 @@ Licensing note: if the server variant ever embeds AGPL code (for example libsign
 
 1. **Multiple devices per member.** Should Alice be able to sign from her phone *or* her laptop? Options: give each device its own FROST share (which changes `n` and makes the threshold mean "devices" not "people"), or use a nested 1-of-2 inside Alice's slot (complex). v1 says one device per member per group.
 2. **Username uniqueness across groups.** Usernames are per group today. Do we want a global namespace? It would need a registry, which is a server or a blockchain, and that's a lot to take on.
-3. **Plugin distribution.** A signed index on a website? Content-addressed via IPFS? Peer-to-peer within the group (one member uploads, others fetch from them by hash)? The last fits the philosophy best.
+3. **Extension distribution.** For desktop and Android outside the store: a signed index on a website? Content-addressed via IPFS? Peer-to-peer within the group (one member uploads, others fetch from them by hash)? The last fits the philosophy best.
 4. **Proposal privacy.** Do all `n` members see every proposal, or only those asked to sign? Default: all members see everything. That's the point of a shared treasury.
 5. **Legal and regulatory.** Depending on jurisdiction, software that coordinates group custody may draw regulatory attention, especially the server variant if we operate it. This needs a lawyer before any hosted offering.
 6. **Nonces and slow signing.** Section 7.4 keeps signing nonces in memory only, so an approval is lost if the app closes before enough members answer. Saving them would let people approve hours apart, but a nonce must never be used twice. If we save them, each one has to be encrypted, tied to one transaction, and deleted before its signature share is sent.
+7. **Who reviews extensions?** Curated extensions carry the project's signature, so someone has to check each one and each update. We need to decide who, how, and what happens when a bad one gets through.
+8. **Signing that takes several steps.** The interface assumes one round of `sign-request`s per payment. Some networks need the group to sign, wait for an answer, and sign again. Do we add sessions to the interface, or leave those networks out?
+9. **Changing an agreed rate.** Lowering it takes value from everyone who holds the asset. Should it need more approvals than a payment, or a waiting period?
