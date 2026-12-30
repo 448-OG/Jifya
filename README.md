@@ -198,7 +198,7 @@ sequenceDiagram
 
 Round 2 packages are secret, even from the rest of the group. If they were posted openly in the chat, anyone could put the pieces together and rebuild the whole key. That's why each one is encrypted to a single person with [HPKE](https://www.rfc-editor.org/rfc/rfc9180) before it leaves the phone.
 
-*In the code today:* round 1, round 2 and the HPKE encryption. *Still to do:* the echo step, and signing round 1 with the device key.
+*In the code today:* round 1, round 2, the HPKE encryption, and signing every package with the device key. *Still to do:* the echo step.
 
 These are the states each phone moves through. It saves its state after each one, so it can stop anywhere and carry on later.
 
@@ -257,10 +257,10 @@ The plan is a limit of **1,000 members**. The amount of data grows roughly with 
 
 | Group | Each phone downloads during setup |
 |---|---|
-| 3 of 5 | about 2.4 KB |
-| 667 of 1,000 | about 22 MB |
+| 3 of 5 | about 3 KB |
+| 667 of 1,000 | about 23 MB |
 
-These numbers are worked out from real message sizes in a 2-of-3 test (282 bytes for round 1 and 288 bytes for each round 2 package). The largest group we've actually run has three members.
+These numbers are worked out from real message sizes in a 3-of-5 test (about 405 bytes for round 1 and 335 bytes for each round 2 package). The largest group we've actually run has five simulated members.
 
 Pick a threshold you can still reach if two people lose their phones. That means having at least two more members than you need: 3 of 5 rather than 2 of 3.
 
@@ -402,13 +402,15 @@ We also need to measure how big a group it can handle. The largest groups need m
 
 **Working**
 
-- Key setup and a threshold signature, using test data. A prototype ran both across two devices, and the Rust core has done the same with three simulated members.
+- Key setup and a threshold signature, using test data. A prototype ran both across two devices, and the Rust core does the same with up to five simulated members.
 - Encrypting each round 2 package so that only its recipient can open it.
+- Signing every key setup message with the sender's device key, so a relay can't change one without being noticed.
+- Key setup when people are away: messages can arrive late, twice or out of order.
+
+You can run all of this yourself with `cargo test --workspace`.
 
 **In progress**
 
-- `master` doesn't compile right now. A change to how device keys are shared is only half finished. The last commit from before that change is `2a24e20`, and it needs a newer `fqdn` version than the one it asks for.
-- Finishing the signing flow in the library.
 - The Android app. It's a private prototype for now, and it will be published when it's ready for alpha testing.
 
 **Next**

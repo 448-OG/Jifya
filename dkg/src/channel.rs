@@ -1,7 +1,7 @@
 use frost_dkg_types::{
     FinalizedSigningEvent, FrostCredentialSeed, FrostEventHash, FrostMessageEnvelope,
-    FrostOpsResult, FrostRelayMessageEnvelope, FrostSigningEvent, MinMaxParticipants,
-    SignalAcknowledgement, SldTld, TransmitFrostRound2,
+    FrostOpsResult, FrostRelayMessageEnvelope, MinMaxParticipants, SignalAcknowledgement, SldTld,
+    TransmitFrostRound2,
 };
 
 pub trait FrostAuthenticatedChannel: Sized {

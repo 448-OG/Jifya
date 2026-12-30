@@ -38,6 +38,7 @@ file-format.workspace = true
 zeroize = { workspace = true, features = ["aarch64", "simd"] }
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 async-dup.workspace = true
 async-lock.workspace = true
 frost-ed25519 = { workspace = true, default-features = false, features = [

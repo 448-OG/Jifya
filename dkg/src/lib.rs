@@ -8,23 +8,22 @@ mod channel;
 pub use channel::*;
 
 mod signing;
-pub use signing::*;
+
+#[cfg(test)]
+mod flow_tests;
 
 #[cfg(test)]
 mod sanity_checks {
-    use std::{
-        collections::{BTreeMap, HashMap, HashSet},
-        sync::LazyLock,
-    };
+    use std::collections::{BTreeMap, HashMap, HashSet};
 
     use async_dup::Arc;
     use async_lock::{Mutex, RwLock};
     use frost_dkg_types::{
         AsymmetricKeypairBytes, AsymmetricVerifyingKeyBytes, Blake3HashBytes, Byte32Array,
-        EphemeralClientDeviceKeypair, FinalizedParticipants, FrostCredentialSeed, FrostDkgState,
-        FrostMessageEnvelope, FrostOpsError, FrostOpsResult, FrostRelayMessageEnvelope,
-        FrostRoundPackage, FrostSigningEventInfo, FrostSigningEventKey, MinMaxParticipants,
-        Round1Participants, SldTld,
+        EphemeralClientDeviceKeypair, FinalizedParticipants, FinalizedSigningEvent,
+        FrostCredentialSeed, FrostDkgState, FrostMessageEnvelope, FrostOpsError, FrostOpsResult,
+        FrostRelayMessageEnvelope, FrostRoundPackage, FrostSigningEventInfo, FrostSigningEventKey,
+        MinMaxParticipants, Round1Participants, SignalAcknowledgement, SldTld, TransmitFrostRound2,
         finalized::{FrostKeyPackageBytes, FrostPublicKeyPackage},
         round1::{self, Round1PackageBytes},
         round2,
@@ -33,27 +32,21 @@ mod sanity_checks {
 
     use crate::{DkgStateHandler, FrostAuthenticatedChannel, FrostDkgStorage};
 
-    type FrostEd25519DkgHandler =
+    pub(crate) type FrostEd25519DkgHandler =
         DkgStateHandler<frost_ed25519::Ed25519Sha512, Arc<RwLock<ClientStorage>>, ClientMemNetwork>;
-
-    static REMOTE_SERVER: LazyLock<Mutex<RemoteServer>> =
-        LazyLock::new(|| Mutex::new(RemoteServer::new("example.com")));
 
     #[test]
     fn module() {
         smol::block_on(async move {
-            REMOTE_SERVER
-                .lock()
-                .await
-                .set_min_max(MinMaxParticipants { min: 2, max: 3 });
+            let server = RemoteServer::shared(MinMaxParticipants { min: 2, max: 3 });
 
             let party1_storage = ClientStorage::init().await.unwrap();
             let party2_storage = ClientStorage::init().await.unwrap();
             let party3_storage = ClientStorage::init().await.unwrap();
 
-            let party1_channel = ClientMemNetwork::init().await.unwrap();
-            let party2_channel = ClientMemNetwork::init().await.unwrap();
-            let party3_channel = ClientMemNetwork::init().await.unwrap();
+            let party1_channel = ClientMemNetwork::init(&server).await.unwrap();
+            let party2_channel = ClientMemNetwork::init(&server).await.unwrap();
+            let party3_channel = ClientMemNetwork::init(&server).await.unwrap();
 
             let party1 = FrostEd25519DkgHandler::init(
                 frost_ed25519::Ed25519Sha512,
@@ -77,11 +70,8 @@ mod sanity_checks {
             .await
             .unwrap();
 
-            let sld_tld = SldTld::new(
-                &REMOTE_SERVER.lock().await.organization,
-                Byte32Array::default(),
-            )
-            .unwrap();
+            let sld_tld =
+                SldTld::new(&server.lock().await.organization, Byte32Array::default()).unwrap();
 
             {
                 // Init SLD-TLD
@@ -287,55 +277,25 @@ mod sanity_checks {
                 assert!(party3_akp.signing_key() != party1_akp.signing_key());
                 assert!(party3_akp.signing_key() != party2_akp.signing_key());
 
-                for value in party1.get_participants(&sld_tld).await.unwrap().0 {
-                    assert!(
-                        value.1 == party2_akp.verifying_key_encodable()
-                            || value.1 == party3_akp.verifying_key_encodable()
-                    );
+                // Everyone ends up with the same list, and it includes themselves
+                let mut expected = vec![
+                    (
+                        party1.credential_seed(&sld_tld).await.unwrap().unwrap(),
+                        party1_akp.verifying_key_encodable(),
+                    ),
+                    (
+                        party2.credential_seed(&sld_tld).await.unwrap().unwrap(),
+                        party2_akp.verifying_key_encodable(),
+                    ),
+                    (
+                        party3.credential_seed(&sld_tld).await.unwrap().unwrap(),
+                        party3_akp.verifying_key_encodable(),
+                    ),
+                ];
+                expected.sort();
 
-                    assert!(
-                        value.0 == party2.credential_seed(&sld_tld).await.unwrap().unwrap()
-                            || value.0 == party3.credential_seed(&sld_tld).await.unwrap().unwrap()
-                    );
-
-                    assert!(
-                        value.0 != party1.credential_seed(&sld_tld).await.unwrap().unwrap()
-                            && value.1 != party1_akp.verifying_key_encodable()
-                    );
-                }
-
-                for value in party2.get_participants(&sld_tld).await.unwrap().0 {
-                    assert!(
-                        value.1 == party1_akp.verifying_key_encodable()
-                            || value.1 == party3_akp.verifying_key_encodable()
-                    );
-
-                    assert!(
-                        value.0 == party1.credential_seed(&sld_tld).await.unwrap().unwrap()
-                            || value.0 == party3.credential_seed(&sld_tld).await.unwrap().unwrap()
-                    );
-
-                    assert!(
-                        value.0 != party2.credential_seed(&sld_tld).await.unwrap().unwrap()
-                            && value.1 != party2_akp.verifying_key_encodable()
-                    );
-                }
-
-                for value in party3.get_participants(&sld_tld).await.unwrap().0 {
-                    assert!(
-                        value.1 == party1_akp.verifying_key_encodable()
-                            || value.1 == party2_akp.verifying_key_encodable()
-                    );
-
-                    assert!(
-                        value.0 == party1.credential_seed(&sld_tld).await.unwrap().unwrap()
-                            || value.0 == party2.credential_seed(&sld_tld).await.unwrap().unwrap()
-                    );
-
-                    assert!(
-                        value.0 != party3.credential_seed(&sld_tld).await.unwrap().unwrap()
-                            && value.1 != party3_akp.verifying_key_encodable()
-                    );
+                for party in [&party1, &party2, &party3] {
+                    assert_eq!(party.get_participants(&sld_tld).await.unwrap().0, expected);
                 }
             }
         })
@@ -358,17 +318,17 @@ mod sanity_checks {
         finalized_public_package: Option<FrostPublicKeyPackage>,
     }
 
-    struct ClientStorage {
+    pub(crate) struct ClientStorage {
         participant_info: HashMap<Blake3HashBytes, ParticipantInfo>,
         received_round1_packages: BTreeMap<Vec<u8>, FrostRoundPackage<round1::Round1PackageBytes>>,
         // Received from each participant using encrypted authenticated channel
         received_round2_packages: Vec<FrostRoundPackage<round2::Round2PackageBytes>>,
-        events: BTreeMap<[u8; 44], FrostSigningEventInfo>,
+        pub(crate) events: BTreeMap<[u8; 44], FrostSigningEventInfo>,
     }
 
     impl ClientStorage {
         // TODO test when state already initialized
-        async fn init() -> FrostOpsResult<Arc<RwLock<Self>>> {
+        pub(crate) async fn init() -> FrostOpsResult<Arc<RwLock<Self>>> {
             let init = ClientStorage {
                 participant_info: HashMap::default(),
                 received_round1_packages: BTreeMap::default(),
@@ -1160,13 +1120,17 @@ mod sanity_checks {
         }
     }
 
-    struct ClientMemNetwork(SldTld);
+    pub(crate) struct ClientMemNetwork {
+        sld_tld: SldTld,
+        server: Arc<Mutex<RemoteServer>>,
+    }
 
     impl ClientMemNetwork {
-        async fn init() -> FrostOpsResult<Self> {
-            Ok(Self(
-                SldTld::new("example.com", Byte32Array::default()).unwrap(),
-            ))
+        pub(crate) async fn init(server: &Arc<Mutex<RemoteServer>>) -> FrostOpsResult<Self> {
+            Ok(Self {
+                sld_tld: SldTld::new("example.com", Byte32Array::default()).unwrap(),
+                server: server.clone(),
+            })
         }
     }
 
@@ -1175,9 +1139,9 @@ mod sanity_checks {
             &self,
             envelope: FrostRelayMessageEnvelope<FrostCredentialSeed>,
         ) -> FrostOpsResult<MinMaxParticipants> {
-            assert!(self.0.checked() == envelope.sld_tld_checked);
+            assert!(self.sld_tld.checked() == envelope.sld_tld_checked);
 
-            let mut remote_lock = REMOTE_SERVER.lock().await;
+            let mut remote_lock = self.server.lock().await;
 
             remote_lock.participants.push(envelope.payload);
 
@@ -1196,7 +1160,7 @@ mod sanity_checks {
             _sld_tld: &SldTld,
             envelope: FrostMessageEnvelope,
         ) -> FrostOpsResult<()> {
-            REMOTE_SERVER
+            self.server
                 .lock()
                 .await
                 .receive_round1_dkg_broadcast(envelope);
@@ -1208,7 +1172,8 @@ mod sanity_checks {
             &self,
             _sld_tld: &SldTld,
         ) -> FrostOpsResult<Vec<FrostMessageEnvelope>> {
-            Ok(REMOTE_SERVER
+            Ok(self
+                .server
                 .lock()
                 .await
                 .round1_dkg_messages
@@ -1222,7 +1187,7 @@ mod sanity_checks {
             _sld_tld: &SldTld,
             envelopes: Vec<FrostMessageEnvelope>,
         ) -> FrostOpsResult<()> {
-            REMOTE_SERVER
+            self.server
                 .lock()
                 .await
                 .receive_round2_dkg_unicast(envelopes);
@@ -1235,70 +1200,75 @@ mod sanity_checks {
             _sld_tld: &SldTld,
             credential_seed: &FrostCredentialSeed,
         ) -> FrostOpsResult<Vec<FrostMessageEnvelope>> {
-            Ok(REMOTE_SERVER
+            Ok(self
+                .server
                 .lock()
                 .await
                 .round2_dkg_messages
                 .get(credential_seed)
                 .cloned()
-                .unwrap())
+                .unwrap_or_default())
         }
 
         async fn signal_ack(
             &self,
             ack: frost_dkg_types::SignalAcknowledgement,
         ) -> FrostOpsResult<()> {
-            todo!()
+            self.server.lock().await.acks.push(ack);
+
+            Ok(())
         }
 
         async fn finalized_signing_event(
             &self,
-            sld_tld: &SldTld,
+            _sld_tld: &SldTld,
             finalized: frost_dkg_types::FinalizedSigningEvent,
         ) -> FrostOpsResult<()> {
-            todo!()
+            self.server.lock().await.finalized.push(finalized);
+
+            Ok(())
         }
 
         async fn receive_round2_signature_shares(
             &self,
-            event_hash: frost_dkg_types::FrostEventHash,
+            _event_hash: frost_dkg_types::FrostEventHash,
             shares: Vec<frost_dkg_types::TransmitFrostRound2>,
         ) -> FrostOpsResult<()> {
-            todo!()
+            self.server.lock().await.shares.extend(shares);
+
+            Ok(())
         }
 
         async fn update_signing_event(
             &self,
-            sld_tld: SldTld,
+            _sld_tld: SldTld,
             payload: frost_dkg_types::TransmitFrostRound2,
         ) -> FrostOpsResult<()> {
-            todo!()
+            self.server.lock().await.shares.push(payload);
+
+            Ok(())
         }
     }
 
     #[derive(Debug, Default)]
-    struct RemoteServer {
+    pub(crate) struct RemoteServer {
         organization: String,
         min_max: MinMaxParticipants,
         participants: Vec<FrostCredentialSeed>,
-        round1_dkg_messages: HashSet<FrostMessageEnvelope>,
-        round2_dkg_messages: HashMap<FrostCredentialSeed, Vec<FrostMessageEnvelope>>,
-        messages: BTreeMap<FrostSigningEventKey, FrostSigningEventInfo>,
+        pub(crate) round1_dkg_messages: HashSet<FrostMessageEnvelope>,
+        pub(crate) round2_dkg_messages: HashMap<FrostCredentialSeed, Vec<FrostMessageEnvelope>>,
+        pub(crate) acks: Vec<SignalAcknowledgement>,
+        pub(crate) shares: Vec<TransmitFrostRound2>,
+        pub(crate) finalized: Vec<FinalizedSigningEvent>,
     }
 
     impl RemoteServer {
-        fn new(organization: &str) -> Self {
-            Self {
-                organization: organization.to_string(),
-                min_max: MinMaxParticipants { min: 2, max: 3 },
+        pub(crate) fn shared(min_max: MinMaxParticipants) -> Arc<Mutex<Self>> {
+            Arc::new(Mutex::new(Self {
+                organization: "example.com".to_string(),
+                min_max,
                 ..Default::default()
-            }
-        }
-
-        fn set_min_max(&mut self, min_max: MinMaxParticipants) -> &mut Self {
-            self.min_max = min_max;
-
-            self
+            }))
         }
 
         fn is_valid_participant(&self, participant: &FrostCredentialSeed) -> bool {

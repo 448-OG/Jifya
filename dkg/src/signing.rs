@@ -7,8 +7,8 @@ use frost_dkg_types::{
     FinalizedSigningEvent, FrostCredentialSeed, FrostDkgState, FrostMessageSigners, FrostOpsError,
     FrostOpsResult, FrostSignatureBytes, FrostSignatureShareBytes, FrostSigningCommitmentsBytes,
     FrostSigningEvent, FrostSigningEventInfo, FrostSigningEventState, FrostSigningMessageOrigin,
-    FrostSigningNoncesBytes, ReceivedEventAcks, ReceivedSignatureShares, SignalAcknowledgement,
-    SldTld, Tai64NTimestamp, TransmitFrostRound2,
+    FrostSigningNoncesBytes, FrostSigningPackageBytes, ReceivedEventAcks, ReceivedSignatureShares,
+    SignalAcknowledgement, SldTld, Tai64NTimestamp, TransmitFrostRound2,
 };
 use zeroize::Zeroize;
 
@@ -43,7 +43,10 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
         }
 
         if signal.metadata().size() > EVENT_MAX_MESSAGE_SIZE {
-            errors.push("The message size exceeds 1MiB".to_string());
+            errors.push(format!(
+                "The message size exceeds {} MiB",
+                EVENT_MAX_MESSAGE_SIZE / (1024 * 1024)
+            ));
         }
 
         if FileFormat::from_media_type(signal.metadata().media_type()).is_empty() {
@@ -100,8 +103,7 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             errors.push("This event contains accepted or rejected messages yet I have not acknowledged that anything".to_string());
         }
 
-        let current_event_hash = signal.event_hash();
-        if signal.event_hash() != current_event_hash {
+        if signal.event_hash() != signal.claimed_event_hash() {
             errors.push("The hash of the event to sign is invalid".to_string());
         }
 
@@ -176,73 +178,15 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
         self.channel().signal_ack(ack).await
     }
 
-    // returns `(FrostSigningEvent, Vec of errors)`
+    /// Returns `(FrostSigningEvent, Vec of errors)`
+    ///
+    /// All members have to receive the same compiled list of acknowledgements.
+    /// The list decides who signs, and shares made from different lists can't be
+    /// joined together.
     pub async fn receive_signal_acks(
         &self,
         mut received_ack: ReceivedEventAcks,
     ) -> FrostOpsResult<(FrostSigningEvent, Vec<String>)> {
-        fn validate_data<C: Ciphersuite>(
-            stored_event: &FrostSigningEvent,
-            ack: &SignalAcknowledgement,
-            errors: &mut Vec<String>,
-            participants: &FinalizedParticipants,
-            commitments_map: &mut BTreeMap<
-                frost_core::Identifier<C>,
-                frost_core::round1::SigningCommitments<C>,
-            >,
-        ) -> FrostOpsResult<bool> {
-            if stored_event.event_hash() != ack.event_hash() {
-                errors.push(format!(
-                    "Event hash in acknowledgement does not match event hash for signal event. Culprit is `{}`",
-                    ack.signer().seed()
-                ));
-            }
-
-            if stored_event.get_timestamp() > ack.timestamp() {
-                errors.push(format!(
-                    "Acknowledgement cannot be earlier than when the message was created. Culprit is `{}`",
-                    ack.signer().seed()
-                ));
-            }
-
-            let computed_hash = ack.hash();
-
-            if computed_hash != ack.binding_hash() {
-                errors.push(format!(
-                    "Binding hash error. Culprit is `{}`",
-                    ack.signer().seed()
-                ));
-            }
-
-            if let Some(commitment) = ack.accepted() {
-                match commitment.to_frost::<C>() {
-                    Ok(value) => {
-                        let key = ack.signer().frost_identifier::<C>()?;
-                        commitments_map.insert(key, value);
-                    }
-                    Err(error) => {
-                        errors.push(format!(
-                            "Invalid signing commitment. Culprit is `{}`. Error details: `{error}`!",
-                            ack.signer().seed()
-                        ));
-                    }
-                }
-            }
-
-            let avk = participants
-                .get_asymmetric_verifying_key(ack.signer())
-                .ok_or(FrostOpsError::AsymmetricVerifyingKeyBytesNotFound(
-                    ack.signer().seed().to_string(),
-                ))?;
-
-            let avk = avk.from_bytes()?;
-            let signature = ack.signature().from_bytes();
-
-            Ok(avk
-                .verify_strict(computed_hash.as_bytes(), &signature)
-                .is_ok())
-        }
-
         let (my_credential_seed, mut stored_event, participants, key_package, akp, sld_tld) = self
             .storage()
             .get_requirements_to_verify_event(&received_ack.sld_tld, received_ack.store_key)
@@ -269,44 +213,58 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 );
         }
 
-        let mut commitments_map = BTreeMap::<
-            frost_core::Identifier<C>,
-            frost_core::round1::SigningCommitments<C>,
-        >::default();
+        for ack in received_ack.acks {
+            let culprit = ack.signer().seed().to_string();
 
-        received_ack.acks.into_iter().try_for_each(|ack| {
-            if validate_data(
-                &stored_event.event,
-                &ack,
-                &mut errors,
-                &participants,
-                &mut commitments_map,
-            )? {
-                if ack.accepted().is_some() {
-                    stored_event.event.add_accepted(ack.clone());
-                } else {
-                    stored_event.event.add_rejected(ack.clone());
-                }
-            } else {
+            // Phone clocks are often a little off, so this is reported but it
+            // doesn't throw the answer away
+            if stored_event.event.get_timestamp() > ack.timestamp() {
                 errors.push(format!(
-                    "Invalid signature for acknowledgement. Culprit is `{}`",
-                    ack.signer().seed()
+                    "Acknowledgement cannot be earlier than when the message was created. Culprit is `{culprit}`"
                 ));
             }
 
-            Ok::<_, FrostOpsError>(())
-        })?;
+            if let Err(reason) = validate_ack::<C>(&stored_event.event, &ack, &participants) {
+                errors.push(format!("{reason}. Culprit is `{culprit}`"));
+
+                continue;
+            }
+
+            let previous = stored_event
+                .event
+                .accepted()
+                .iter()
+                .chain(stored_event.event.rejected())
+                .find(|previous| previous.signer() == ack.signer());
+
+            // Every signer counts once, no matter how many answers they send
+            if let Some(previous) = previous {
+                if previous != &ack {
+                    errors.push(format!(
+                        "More than one answer was received so only the first is counted. Culprit is `{culprit}`"
+                    ));
+                }
+
+                continue;
+            }
+
+            if ack.accepted().is_some() {
+                stored_event.event.add_accepted(ack);
+            } else {
+                stored_event.event.add_rejected(ack);
+            }
+        }
 
         let mut key_package = key_package.to_frost::<C>()?;
-        let threshold = *key_package.min_signers();
+        let threshold = *key_package.min_signers() as usize;
+        let num_of_signers = stored_event.event.signers().0.len();
 
-        if stored_event.event.accepted().len() >= threshold as usize {
+        if stored_event.event.accepted().len() >= threshold {
             stored_event
                 .event
                 .modify_state(FrostSigningEventState::Round2);
-        }
-
-        if stored_event.event.rejected().len() >= threshold as usize {
+        } else if stored_event.event.rejected().len() > num_of_signers.saturating_sub(threshold) {
+            // Too few signers are left to ever reach the threshold
             stored_event
                 .event
                 .modify_state(FrostSigningEventState::Rejected);
@@ -314,46 +272,79 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
 
         stored_event.event.set_compiled_at(received_ack.compiled_at);
 
+        let mut my_signature_share = Option::<FrostSignatureShareBytes>::default();
+
         if stored_event.event.get_state() == FrostSigningEventState::Round2 {
+            let commitments_map = stored_event
+                .event
+                .accepted()
+                .iter()
+                .filter_map(|ack| Some((ack.signer(), ack.accepted()?)))
+                .map(|(signer, commitments)| {
+                    Ok((
+                        signer.frost_identifier::<C>()?,
+                        commitments.to_frost::<C>()?,
+                    ))
+                })
+                .collect::<FrostOpsResult<BTreeMap<_, _>>>()?;
+
             let signing_package = frost_core::SigningPackage::new(
                 commitments_map,
                 stored_event.event.event_hash().as_bytes(),
             );
-            let mut signer_nonces = stored_event
-                .nonces
-                .as_ref()
-                .ok_or(FrostOpsError::FrostSigningNoncesNotFound)?
-                .to_frost::<C>()?;
-            let signature_share =
-                frost_core::round2::sign(&signing_package, &signer_nonces, &key_package)?;
 
-            signer_nonces.zeroize();
-            key_package.zeroize();
+            // Every member needs this to join the signature shares later, even
+            // the ones who rejected the event
+            stored_event
+                .signing_package
+                .replace(FrostSigningPackageBytes::encode(&signing_package)?);
 
-            let signature_share_bytes = FrostSignatureShareBytes::encode(signature_share);
+            let i_accepted = stored_event
+                .event
+                .accepted()
+                .iter()
+                .any(|ack| ack.signer() == &my_credential_seed);
 
-            stored_event.signature_share.replace(signature_share_bytes);
+            if i_accepted {
+                // Signing twice with the same nonces gives away the key share, so
+                // they are taken out of the event here and the event is saved
+                // without them before the share is sent.
+                let mut signer_nonces = stored_event
+                    .nonces
+                    .take()
+                    .ok_or(FrostOpsError::FrostSigningNoncesNotFound)?
+                    .to_frost::<C>()?;
+                let signature_share =
+                    frost_core::round2::sign(&signing_package, &signer_nonces, &key_package)?;
+
+                signer_nonces.zeroize();
+
+                let signature_share = FrostSignatureShareBytes::encode(signature_share);
+
+                stored_event
+                    .signature_share
+                    .replace(signature_share.clone());
+                my_signature_share.replace(signature_share);
+            }
         }
+
+        key_package.zeroize();
 
         stored_event.latest_timestamp = Tai64NTimestamp::now();
 
         let return_event = stored_event.event.clone();
         let event_hash = stored_event.event.event_hash();
 
-        let mut signature_share_bytes = stored_event.signature_share.clone();
+        self.storage().set_signing_event(stored_event).await?;
 
-        self.storage()
-            .set_signing_event(stored_event.clone())
-            .await?;
-
-        if let Some(signature_share_bytes) = signature_share_bytes.take() {
+        if let Some(signature_share) = my_signature_share {
             self.channel()
                 .update_signing_event(
                     sld_tld,
                     TransmitFrostRound2 {
                         credential: my_credential_seed,
                         timestamp: Tai64NTimestamp::now(),
-                        signature_share: signature_share_bytes,
+                        signature_share,
                         event_hash,
                         binding_hash: Blake3HashBytes::default(),
                         binding_signature: AsymmetricSignatureBytes::default(),
@@ -372,20 +363,13 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
         sld_tld: SldTld,
         received_shares: ReceivedSignatureShares,
     ) -> FrostOpsResult<()> {
-        let (
-            my_credential_seed,
-            mut stored_event,
-            key_package,
-            group_public_package,
-            participants,
-            akp,
-        ) = self
-            .storage()
-            .get_requirements_to_verify_signature_shares(
-                &sld_tld.to_storage_key(),
-                received_shares.event_key,
-            )
-            .await?;
+        let (my_credential_seed, mut stored_event, _, group_public_package, participants, akp) =
+            self.storage()
+                .get_requirements_to_verify_signature_shares(
+                    &sld_tld.to_storage_key(),
+                    received_shares.event_key,
+                )
+                .await?;
 
         let signers_len = received_shares.shares.len();
 
@@ -417,12 +401,12 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             BTreeMap::<frost_core::Identifier<C>, frost_core::round2::SignatureShare<C>>::default();
 
         for share in received_shares.shares {
+            // Members sign at different times, so a share made before mine is fine
             if share.timestamp < stored_event.event.get_timestamp()
-                || share.timestamp < stored_event.latest_timestamp
                 || share.timestamp > received_shares.compiled_at
             {
                 errors.push(format!(
-                    "The timestamp for the received signature share must be later than the signal timestamp, internal latest round1 timestamp and less than the compiled_at timestamp for received shares. Culprit is `{}`",
+                    "The timestamp for the received signature share must be later than the signal timestamp and earlier than the compiled_at timestamp for received shares. Culprit is `{}`",
                     share.credential.seed()
                 ));
 
@@ -446,6 +430,15 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 continue;
             }
 
+            if share.event_hash != stored_event.event.event_hash() {
+                errors.push(format!(
+                    "This signature share is for a different event. Culprit is `{}`",
+                    share.credential.seed()
+                ));
+
+                continue;
+            }
+
             let avk = participants
                 .get_asymmetric_verifying_key(&share.credential)
                 .ok_or(FrostOpsError::FrostCredentialNotSet)?;
@@ -454,7 +447,8 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
 
             if avk
                 .from_bytes()?
-                .verify_strict(share.binding_hash.as_bytes(), &binding_signature)
+                // Hash the share again instead of trusting the hash that came with it
+                .verify_strict(share.binding_hash().as_bytes(), &binding_signature)
                 .is_err()
             {
                 errors.push(format!(
@@ -471,16 +465,6 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             }
         }
 
-        let mut key_package = key_package.to_frost::<C>()?;
-        let threshold = *key_package.min_signers();
-
-        if (threshold as usize) < valid_shares.len() {
-            return Err(FrostOpsError::InsufficientSigners {
-                threshold,
-                num_of_signers: valid_shares.len(),
-            });
-        }
-
         let signing_package = stored_event
             .signing_package
             .as_ref()
@@ -488,11 +472,19 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             .to_frost::<C>()?;
         let pubkey_package = group_public_package.to_frost::<C>()?;
 
+        // Everyone who is part of the signing package has to send their share
+        let expected_shares = signing_package.signing_commitments().len();
+
+        if valid_shares.len() < expected_shares {
+            return Err(FrostOpsError::InsufficientSigners {
+                threshold: expected_shares as u16,
+                num_of_signers: valid_shares.len(),
+            });
+        }
+
         let group_signature =
             frost_core::aggregate(&signing_package, &valid_shares, &pubkey_package)?;
         let group_signature = FrostSignatureBytes::encode(&group_signature)?;
-
-        key_package.zeroize();
 
         stored_event.signature.replace(group_signature);
         stored_event.latest_timestamp = Tai64NTimestamp::now();
@@ -544,4 +536,43 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
     ) -> bool {
         participants.is_valid_participant(origin)
     }
+}
+
+/// Checks everything about an acknowledgement that decides if it can be counted
+fn validate_ack<C: Ciphersuite>(
+    event: &FrostSigningEvent,
+    ack: &SignalAcknowledgement,
+    participants: &FinalizedParticipants,
+) -> Result<(), String> {
+    if !event.is_valid_signer(ack.signer()) {
+        return Err("This signer was not asked to sign this event".to_string());
+    }
+
+    if event.event_hash() != ack.event_hash() {
+        return Err(
+            "Event hash in acknowledgement does not match event hash for signal event".to_string(),
+        );
+    }
+
+    let computed_hash = ack.hash();
+
+    if computed_hash != ack.binding_hash() {
+        return Err("Binding hash error".to_string());
+    }
+
+    participants
+        .get_asymmetric_verifying_key(ack.signer())
+        .ok_or("The device key of this signer was not found".to_string())?
+        .from_bytes()
+        .map_err(|error| error.to_string())?
+        .verify_strict(computed_hash.as_bytes(), &ack.signature().from_bytes())
+        .or(Err("Invalid signature for acknowledgement".to_string()))?;
+
+    if let Some(commitment) = ack.accepted() {
+        commitment
+            .to_frost::<C>()
+            .map_err(|error| format!("Invalid signing commitment. Error details: `{error}`"))?;
+    }
+
+    Ok(())
 }

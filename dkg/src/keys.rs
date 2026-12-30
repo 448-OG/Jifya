@@ -3,10 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use frost_core::Ciphersuite;
 
 use frost_dkg_types::{
-    AsymmetricKeypairBytes, AsymmetricVerifyingKeyBytes, Byte32Array,
-    EphemeralClientDeviceVerifyingKey, FinalizedParticipants, FrostCredentialSeed, FrostDkgState,
-    FrostMessageEnvelope, FrostOpsError, FrostOpsResult, FrostRoundPackage, SldTld,
-    Tai64NTimestamp, TransmitType,
+    AsymmetricKeypairBytes, AsymmetricVerifyingKeyBytes, EphemeralClientDeviceVerifyingKey,
+    FinalizedParticipants, FrostCredentialSeed, FrostDkgState, FrostMessageEnvelope, FrostOpsError,
+    FrostOpsResult, FrostRoundPackage, SldTld, Tai64NTimestamp, TransmitType,
     finalized::{FrostKeyPackageBytes, FrostPublicKeyPackage},
     round1, round2,
 };
@@ -107,11 +106,13 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
     pub async fn round1_dkg_broadcast(&self, sld_tld: &SldTld) -> FrostOpsResult<()> {
         let (round1_package_queried, ecdvk, credential, min_max) =
             self.storage.get_round1_package(sld_tld).await?;
+        let device_keypair = self.storage.get_asymmetric_keypair(sld_tld).await?;
 
         let envelope: FrostMessageEnvelope = if let Some(package) = round1_package_queried {
             FrostMessageEnvelope::new_broadcast(credential)
                 .set_sld_tld(sld_tld.checked())
                 .generate_empty_he_outputs(ecdvk, &package)?
+                .sign(&device_keypair)?
         } else {
             let (round1_secret, round1_package) = frost_core::keys::dkg::part1(
                 credential.frost_identifier::<C>()?,
@@ -130,6 +131,7 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             FrostMessageEnvelope::new_broadcast(credential)
                 .set_sld_tld(sld_tld.checked())
                 .generate_empty_he_outputs(ecdvk, &round1_package)?
+                .sign(&device_keypair)?
         };
 
         self.channel
@@ -218,6 +220,12 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 continue;
             }
 
+            if let Err(error) = envelope.verify_signature() {
+                invalid.push((envelope.clone(), error));
+
+                continue;
+            }
+
             let decoded_payload = match envelope.clone().decode_empty_he_outputs() {
                 Err(error) => {
                     invalid.push((envelope.clone(), error));
@@ -236,15 +244,18 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 }
             };
 
-            fetched_received_round1_packages.push(FrostRoundPackage {
+            let package = FrostRoundPackage {
                 timestamp: envelope.timestamp(),
                 credential_seed: envelope.sender_credential_seed().clone(),
                 ecdvk: envelope.sender_static_verifying_key().clone(),
+                device_key: envelope.device_key(),
                 payload: decoded_broadcast,
-            });
-        }
+            };
 
-        fetched_received_round1_packages.dedup();
+            if let Err(error) = add_package(&mut fetched_received_round1_packages, package) {
+                invalid.push((envelope.clone(), error));
+            }
+        }
 
         // `+1` because I am also a participant
         let parsed_packages_len = fetched_received_round1_packages.len() + 1;
@@ -269,7 +280,7 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             current_state,
             fetched_received_round1_packages,
             my_ecdk,
-            avk,
+            _,
             round1_secret,
             my_credential_seed,
         ) = self
@@ -278,16 +289,19 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             .await?;
         let expected_state = FrostDkgState::Round2;
 
-        if current_state != expected_state {
+        // A phone that was away may get everyone else's packages before it sends its
+        // own. That moves it on to `Part3`, but the others are still waiting.
+        if current_state != expected_state && current_state != FrostDkgState::Part3 {
             return Err(FrostOpsError::InvalidClientState {
                 current: current_state,
                 expected: expected_state,
             });
         }
 
+        let device_keypair = self.storage.get_asymmetric_keypair(sld_tld).await?;
+
         self.prepare_and_store_round2_dkg_packages(
             sld_tld,
-            avk,
             round1_secret,
             fetched_received_round1_packages,
         )
@@ -301,7 +315,8 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 FrostMessageEnvelope::new_unicast(my_credential_seed.clone())
                     .set_sld_tld(sld_tld.checked())
                     .set_recipient_credential_seed(value.credential_seed)
-                    .generate_he_outputs(my_ecdk.clone(), value.ecdvk, &value.payload)
+                    .generate_he_outputs(my_ecdk.clone(), value.ecdvk, &value.payload)?
+                    .sign(&device_keypair)
             })
             .collect::<FrostOpsResult<Vec<FrostMessageEnvelope>>>()?;
 
@@ -313,7 +328,6 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
     async fn prepare_and_store_round2_dkg_packages(
         &self,
         sld_tld: &SldTld,
-        avk: AsymmetricVerifyingKeyBytes,
         round1_secret: round1::Round1SecretBytes,
         fetched_received_round1_packages: Vec<FrostRoundPackage<round1::Round1PackageBytes>>,
     ) -> FrostOpsResult<()> {
@@ -324,7 +338,11 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
 
         let mut identifier_mapping = HashMap::<
             frost_core::Identifier<C>,
-            (FrostCredentialSeed, EphemeralClientDeviceVerifyingKey),
+            (
+                FrostCredentialSeed,
+                EphemeralClientDeviceVerifyingKey,
+                AsymmetricVerifyingKeyBytes,
+            ),
         >::default();
 
         fetched_received_round1_packages
@@ -333,7 +351,11 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 let identifier = package.credential_seed.frost_identifier::<C>()?;
                 identifier_mapping.insert(
                     identifier,
-                    (package.credential_seed.clone(), package.ecdvk.clone()),
+                    (
+                        package.credential_seed.clone(),
+                        package.ecdvk.clone(),
+                        package.device_key,
+                    ),
                 );
 
                 let round1_package = package.payload.to_frost_package::<C>()?;
@@ -354,11 +376,11 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
         let part2_prepared_packages = part2_packages
             .into_iter()
             .map(|(identifier, package)| {
-                let payload = round2::Round2PackageBytes::parse(&package, avk)?;
+                let payload = round2::Round2PackageBytes::parse(&package)?;
 
                 let timestamp = Tai64NTimestamp::now();
 
-                let (credential_seed, ecdvk) = identifier_mapping
+                let (credential_seed, ecdvk, device_key) = identifier_mapping
                     .get(&identifier)
                     .ok_or(FrostOpsError::UnableToGetTheIdentifierMapping(
                         faster_hex::hex_string_upper(identifier.serialize().as_slice()),
@@ -369,6 +391,7 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                     timestamp,
                     credential_seed,
                     ecdvk,
+                    device_key,
                     payload,
                 };
 
@@ -407,6 +430,12 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
             });
         }
 
+        // Round 2 has to come from the same devices that took part in round 1
+        let (_, round1_packages, ..) = self
+            .storage
+            .get_requirements_to_validate_a_broadcast(sld_tld)
+            .await?;
+
         let round2_envelopes = self
             .channel
             .fetch_round2_uni_casts(sld_tld, &my_credential_seed)
@@ -435,6 +464,26 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 continue;
             }
 
+            if let Err(error) = envelope.verify_signature() {
+                invalid_envelopes.push((envelope.clone(), error));
+
+                continue;
+            }
+
+            let is_same_device = round1_packages.iter().any(|package| {
+                &package.credential_seed == envelope.sender_credential_seed()
+                    && package.device_key == envelope.device_key()
+                    && &package.ecdvk == envelope.sender_static_verifying_key()
+            });
+
+            if !is_same_device {
+                let culprit = envelope.sender_credential_seed().seed().to_string();
+                invalid_envelopes
+                    .push((envelope.clone(), FrostOpsError::DeviceKeyMismatch(culprit)));
+
+                continue;
+            }
+
             let decrypted = match envelope.clone().decode_he_outputs(my_ecdk.clone()) {
                 Ok(value) => value,
                 Err(error) => {
@@ -457,13 +506,14 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
                 timestamp: envelope.timestamp(),
                 credential_seed: envelope.sender_credential_seed().clone(),
                 ecdvk: envelope.sender_static_verifying_key().clone(),
+                device_key: envelope.device_key(),
                 payload,
             };
 
-            stored_received_round2_packages.push(prepared);
+            if let Err(error) = add_package(&mut stored_received_round2_packages, prepared) {
+                invalid_envelopes.push((envelope.clone(), error));
+            }
         }
-
-        stored_received_round2_packages.dedup();
 
         let num_participants = stored_received_round2_packages.len() + 1;
 
@@ -533,7 +583,7 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
 
             prepared_round2_public_packages.insert(identifier, package);
 
-            final_participants.push((value.credential_seed, value.payload.avk));
+            final_participants.push((value.credential_seed, value.device_key));
 
             Ok::<_, FrostOpsError>(())
         })?;
@@ -615,5 +665,37 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
         sld_tld: &SldTld,
     ) -> FrostOpsResult<AsymmetricVerifyingKeyBytes> {
         self.storage.get_asymmetric_verifying_key(sld_tld).await
+    }
+}
+
+/// Keeps one package for each sender.
+///
+/// Phones ask the relay for messages more than once, and a sender may post the
+/// same package again, so seeing it twice is normal. Seeing two *different*
+/// packages from one sender is not, and the first one is kept.
+fn add_package<T: PartialEq>(
+    packages: &mut Vec<FrostRoundPackage<T>>,
+    package: FrostRoundPackage<T>,
+) -> FrostOpsResult<()> {
+    let existing = packages
+        .iter()
+        .find(|existing| existing.credential_seed == package.credential_seed);
+
+    match existing {
+        None => {
+            packages.push(package);
+
+            Ok(())
+        }
+        Some(existing)
+            if existing.payload == package.payload
+                && existing.ecdvk == package.ecdvk
+                && existing.device_key == package.device_key =>
+        {
+            Ok(())
+        }
+        Some(existing) => Err(FrostOpsError::ConflictingPackages(
+            existing.credential_seed.seed().to_string(),
+        )),
     }
 }

@@ -3,7 +3,7 @@ use frost_dkg_types::{
     EphemeralClientDeviceKeypair, EphemeralClientDeviceVerifyingKey, FinalizedParticipants,
     FrostCredentialSeed, FrostDkgState, FrostOpsResult, FrostRelayMessageEnvelope,
     FrostRoundPackage, FrostSigningEvent, FrostSigningEventInfo, FrostSigningEventKey,
-    MinMaxParticipants, Round1Participants, SldTld, Tai64NTimestamp,
+    MinMaxParticipants, Round1Participants, SldTld,
     finalized::{FrostKeyPackageBytes, FrostPublicKeyPackage},
     round1, round2,
 };

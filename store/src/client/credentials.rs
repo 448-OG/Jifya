@@ -14,9 +14,9 @@ impl FrostStorage {
         org_domain: &str,
         credential: &FrostCredentialSeed,
     ) -> FrostOpsResult<()> {
-        let credential_bytes = credential.encode();
-
-        self.insert_if_not_exist(Self::FROST_CREDENTIALS, org_domain, credential_bytes)
+        // The storage layer encodes the value, so encoding it here as well would
+        // make it impossible to decode later
+        self.insert_if_not_exist(Self::FROST_CREDENTIALS, org_domain, credential.clone())
             .await
     }
 

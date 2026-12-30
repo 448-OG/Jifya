@@ -215,8 +215,8 @@ impl FrostSigningEvent {
     /// the user credential. Sorting also ensures the outcome of the hash is the
     /// same for all signers
     pub fn new(mut signers: FrostMessageSigners, sld_tld: SldTld) -> FrostOpsResult<Self> {
-        signers.0.dedup();
         signers.0.sort();
+        signers.0.dedup();
 
         let new_self = Self {
             timestamp: Tai64NTimestamp::now(),
@@ -251,15 +251,15 @@ impl FrostSigningEvent {
     ) -> FrostOpsResult<Self> {
         self.metadata = FrostSigningMessageMetadata::new(message)?;
 
-        Ok(self)
+        Ok(self.set_event_hash())
     }
 
     pub fn add_signer(mut self, signers: FrostCredentialSeed) -> Self {
         self.signers.0.push(signers);
-        self.signers.0.dedup();
         self.signers.0.sort();
+        self.signers.0.dedup();
 
-        self
+        self.set_event_hash()
     }
 
     pub fn signers(&self) -> &FrostMessageSigners {
@@ -289,6 +289,12 @@ impl FrostSigningEvent {
         });
 
         FrostEventHash::pre_hashed(hasher.finalize())
+    }
+
+    /// The hash that came with the event. Compare it with [Self::event_hash], which
+    /// is always worked out from the fields.
+    pub fn claimed_event_hash(&self) -> FrostEventHash {
+        self.event_hash
     }
 
     pub fn set_event_hash(mut self) -> Self {
@@ -375,8 +381,8 @@ pub struct ReceivedEventAcks {
 
 impl ReceivedEventAcks {
     pub fn sort_and_dedup(&mut self) -> &mut Self {
-        self.acks.dedup();
         self.acks.sort();
+        self.acks.dedup();
 
         self
     }

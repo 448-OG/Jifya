@@ -1,8 +1,9 @@
 use bitcode::{Decode, Encode};
 
 use crate::{
-    Blake3HashBytes, EphemeralClientDeviceHeOutputs, EphemeralClientDeviceKeypair,
-    EphemeralClientDeviceVerifyingKey, FrostCredentialSeed, FrostOpsResult,
+    AsymmetricKeypairBytes, AsymmetricSignatureBytes, AsymmetricVerifyingKeyBytes, Blake3HashBytes,
+    EphemeralClientDeviceHeOutputs, EphemeralClientDeviceKeypair,
+    EphemeralClientDeviceVerifyingKey, FrostCredentialSeed, FrostOpsError, FrostOpsResult,
     HeEphemeralVerifyingKey, Tai64NTimestamp, TransmitType,
 };
 
@@ -17,9 +18,15 @@ pub struct FrostMessageEnvelope {
     binding_hash: Blake3HashBytes,
     /// In round1 DKG the `payload` is not encrypted since it is a broadcast
     he_outputs: EphemeralClientDeviceHeOutputs,
+    /// The Ed25519 key of the device that sent this envelope
+    device_key: AsymmetricVerifyingKeyBytes,
+    /// Signature by `device_key` over every other field
+    signature: AsymmetricSignatureBytes,
 }
 
 impl FrostMessageEnvelope {
+    const SIGNING_DOMAIN: &[u8] = b"JIFYA-DKG-ENVELOPE-V1";
+
     pub fn new(
         sender_credential_seed: FrostCredentialSeed,
         transmission_type: TransmitType,
@@ -33,6 +40,8 @@ impl FrostMessageEnvelope {
             recipient_credential_seed: Option::default(),
             binding_hash: Blake3HashBytes::default(),
             he_outputs: EphemeralClientDeviceHeOutputs::default(),
+            device_key: AsymmetricVerifyingKeyBytes::default(),
+            signature: AsymmetricSignatureBytes::default(),
         }
     }
 
@@ -119,6 +128,57 @@ impl FrostMessageEnvelope {
         Blake3HashBytes::pre_hashed(binding_hash.finalize())
     }
 
+    /// Signs the envelope with the key of this device. Call this last, since
+    /// changing any field afterwards makes the signature invalid.
+    pub fn sign(mut self, device_keypair: &AsymmetricKeypairBytes) -> FrostOpsResult<Self> {
+        self.device_key = device_keypair.verifying_key_encodable();
+        self.signature = device_keypair.sign_and_return_encodable(self.signing_hash())?;
+
+        Ok(self)
+    }
+
+    /// Checks that the envelope was signed by the device key it carries.
+    ///
+    /// This proves that nobody changed the envelope on the way. It doesn't prove
+    /// who owns the device key, which is what comparing QR codes is for.
+    pub fn verify_signature(&self) -> FrostOpsResult<()> {
+        self.device_key
+            .from_bytes()?
+            .verify_strict(self.signing_hash().as_bytes(), &self.signature.from_bytes())
+            .or(Err(FrostOpsError::InvalidEnvelopeSignature))
+    }
+
+    /// Every field is prefixed with its length so that bytes can't be moved from
+    /// one field to the next without changing the hash
+    fn signing_hash(&self) -> Blake3HashBytes {
+        let recipient = self
+            .recipient_credential_seed
+            .as_ref()
+            .map(|seed| seed.as_bytes())
+            .unwrap_or_default();
+
+        let mut hasher = blake3::Hasher::new();
+
+        for field in [
+            Self::SIGNING_DOMAIN,
+            self.timestamp.as_slice(),
+            &[self.transmission_type as u8],
+            self.sld_tld.as_bytes(),
+            self.sender_credential_seed.as_bytes(),
+            recipient,
+            self.binding_hash.as_bytes(),
+            self.he_outputs.sender_static_verifying_key.0.as_slice(),
+            self.he_outputs.sender_ephemeral_verifying_key.0.as_slice(),
+            self.he_outputs.ciphertext.as_slice(),
+            self.device_key.0.as_slice(),
+        ] {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+
+        Blake3HashBytes::pre_hashed(hasher.finalize())
+    }
+
     pub fn decode_he_outputs(self, ecdk: EphemeralClientDeviceKeypair) -> FrostOpsResult<Vec<u8>> {
         ecdk.decode_he_outputs(self)
     }
@@ -149,6 +209,10 @@ impl FrostMessageEnvelope {
 
     pub fn binding_hash(&self) -> Blake3HashBytes {
         self.binding_hash
+    }
+
+    pub fn device_key(&self) -> AsymmetricVerifyingKeyBytes {
+        self.device_key
     }
 
     /// In round1 DKG the `payload` is not encrypted since it is a broadcast

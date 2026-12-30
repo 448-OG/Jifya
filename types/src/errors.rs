@@ -171,6 +171,12 @@ pub enum FrostOpsError {
     FrostSigningNoncesNotFound,
     #[error("FROST Signing package was required but not found in storage")]
     FrostSigningPackageNotFound,
+    #[error("The envelope was not signed by the device key it carries")]
+    InvalidEnvelopeSignature,
+    #[error("The device keys of `{0}` are not the ones they sent in round 1")]
+    DeviceKeyMismatch(String),
+    #[error("`{0}` sent two different packages for the same round")]
+    ConflictingPackages(String),
 }
 
 #[derive(Debug, PartialEq, thiserror::Error, Clone, Encode, Decode)]
