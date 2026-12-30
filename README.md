@@ -1,686 +1,426 @@
-# Auth-F
+<p>
+  <img align="left" src="jifya-logo.svg" alt="Animated kanga cloth. A pot tips over on one hearthstone, then sits level on three. The proverb reads: Jifya moja haliinjiki chungu." width="10%">
+</p>
 
-> Threshold Treasury for the masses
 
----
+# Jifya
 
-## 1. Introduction
+> **Jifya moja haliinjiki chungu:** one hearthstone can't hold up a pot. In the same way, one person can't move the group's money. It takes enough of you.
 
-Most groups that hold money together still trust one person with the keys. Think of a club treasurer, a small DAO, a family that shares savings, or a co-op paying its suppliers. That treasurer holds the bank login or the seed phrase, and everyone else hopes they stay honest, stay healthy and don't lose their phone. Crypto multisig wallets were supposed to fix this. In practice they ask every member to buy a hardware wallet, keep a recovery phrase somewhere safe, and learn a new tool for each blockchain. Most people never get past that point.
+Jifya helps a group of people look after Bitcoin together, using the phones they already own.
 
-This project takes a different route. It uses **FROST**, a threshold signature scheme. A group of people jointly creates a single public key, and no one, at any point, holds the matching private key. Each member keeps only a *share*. To move money, some agreed number of members (say 3 of 5) each produce a partial signature with their share. The partial signatures combine into one ordinary-looking signature. To the blockchain or payment network it looks as if a single key signed. Inside the group, no single phone, person or server could have done it alone.
+If your savings group, co-op or family keeps money together, someone usually ends up holding the key. Everyone else has to hope that person stays honest, stays safe and never loses their phone. With Jifya, nobody holds the key. Each phone holds one *share* of it, and a payment only goes out when enough members say yes, for example any 3 out of 5.
 
-The bet behind this design is simple: **the phone people already carry is good enough to be one of those members.** Modern phones have secure hardware, get regular updates and are always with their owner. Add a peer-to-peer app that handles the hard parts automatically (key generation, signing rounds, recovery when someone loses a phone), and a shared treasury becomes something a group of friends can set up in five minutes by scanning each other's QR codes.
+There are no recovery words to write down and no special device to buy. It works like a group chat.
 
-Three ideas run through the rest of this document:
+> [!WARNING]
+> Jifya is an early prototype and nobody has audited it. **Please don't put real money in it.** The app screens on this page are designs, not screenshots. [Where things stand](#where-things-stand) says what works today.
 
-1. **Two kinds of keys, kept separate.** Every *device* has an identity key that never leaves its secure hardware. It answers the question "is this message really from Alice's phone?". Every *member* has a FROST share. The shares answer "has the group agreed to spend this money?". Stealing one kind of key does not give you the other.
-2. **Network-agnostic through sandboxed plugins.** The core knows nothing about any particular decentralized finance network or bank. Each network is supported by a WebAssembly plugin (`wasm32-wasip2`). The plugin parses transactions, tells the app what to show the user, and computes exactly what must be signed. The group has to approve a plugin before it can run.
-3. **No seed phrases.** If a member loses their device, a threshold of the other members can help them rebuild their share on a new device. Nobody ever writes down 24 words.
-
-The rest of the document covers how each part works, where the sharp edges are, and what we are deliberately leaving out of the first version.
+**On this page:** [How it works](#how-it-works) · [What it looks like](#what-it-looks-like) · [Knowing who is who](#knowing-who-is-who) · [Architecture](#architecture) · [ESP32 members](#esp32-members) · [What it can't protect you from](#what-it-cant-protect-you-from) · [Where things stand](#where-things-stand)
 
 ---
 
-## 2. Goals and non-goals
+## How it works
 
-### Goals
+### Making the key
 
-- A FROST treasury library that is generic over `frost-ed25519`, `frost-secp256k1-tr` (x-only Schnorr with key tweaking), `frost-secp256k1` (plain secp256k1 Schnorr) and `frost-p256`, built on `frost-core`.
-- Mobile-first clients (Android, iOS) and desktop clients (Linux, macOS, Windows), all with equal rights in the network.
-- Fully peer-to-peer operation, with an optional, *untrusted* server variant for groups that want better delivery and availability.
-- Transaction parsing, display and sighash computation through group-approved `wasm32-wasip2` components.
-- Recovery without seed phrases, using the repairable threshold scheme.
-- Clear security tiers, so a book club and a company with a seven-figure reserve can use the same software with different settings.
-- A path to embedded and external signers (ESP32, Raspberry Pi, USB devices) behind a single signer abstraction.
+<img src="docs/flow-key-setup.svg" alt="Animation: five phones create a shared key through a relay. Juma's phone is off for a night, the relay keeps his messages, and he catches up in the morning. Each phone ends up with one share." width="100%">
 
-### Non-goals (for v1)
+The phones make the key together. Cryptographers call this *distributed key generation*, or DKG. In the app it's just a button that says **Start key setup**.
 
-- Custody of fiat accounts at banks that offer no API for signed instructions.
-- Anonymity at the network level. Members know each other. We protect message contents and limit metadata, but we are not trying to be Tor.
-- Weighted thresholds (one person holding two shares) in v1. FROST allows it, but it makes the UX and the recovery rules more complicated.
+Everyone has to take part, but not at the same moment. If Juma's battery dies, his messages wait for him and the rest of the group gets on with their day. A setup can take ten minutes or three days, and there's no countdown. The app shows who you're waiting for, and the group can stop and start again whenever it likes.
 
----
+When it's done, there is one group key and every phone has a share of it. The whole key was never on any phone, not even for a second.
 
-## 3. Vocabulary
+### Making a payment
 
-| Term | Meaning in this document |
-|---|---|
-| **Group** | One FROST key: a ciphersuite, a threshold `t`, `n` members and the shared verifying key. A treasury can contain several groups (for example one per network). |
-| **Member** | A person with a username who holds exactly one FROST share in a group. |
-| **Device** | A phone, computer or embedded board running the client. In v1 a member has exactly one active device per group. |
-| **Device Identity Key (DIK)** | A non-exportable key in the device's secure hardware, used to sign envelopes. |
-| **Transport key** | An X25519 key used for Noise handshakes, certified by the DIK. |
-| **Envelope** | The signed wrapper around every protocol message: DKG packages, commitments, signature shares, roster updates, plugin approvals. |
-| **Roster** | The signed list mapping usernames → FROST identifiers → current device keys for a group. |
-| **Share / KeyPackage** | The member's secret signing share, plus public data. This is the only truly secret FROST material. |
-| **PublicKeyPackage** | The group verifying key and every member's verifying share. Public. |
-| **Plugin** | A `wasm32-wasip2` component that implements one of the WIT worlds in section 9. |
-| **Coordinator** | Whichever member runs a signing session. A role, not a privileged node. |
+<img src="docs/flow-payment.svg" alt="Animation: a request to pay for roof repairs goes to five members. Amina, Zawadi and Neema approve, their three pieces join into one signature, and the payment goes to Bitcoin." width="100%">
+
+Someone asks for a payment in the chat. Each member's phone reads the transaction for itself and shows what it really does. Once enough people approve, their pieces join into a single signature.
+
+On the blockchain, that looks like any ordinary payment from one key. Nobody watching can tell there's a group behind it, how many of you there are, or who approved. They can still see the amounts and addresses, as with any Bitcoin payment.
 
 ---
 
-## 4. System overview
+## What it looks like
 
-```
-┌───────────────────────────────────────────────────────────────────┐
-│                         Client (any device)                       │
-│                                                                   │
-│  ┌──────────────┐   ┌─────────────────┐   ┌────────────────────┐  │
-│  │  UI (native  │◄──┤  Treasury core  ├──►│ Plugin host        │  │
-│  │  or Tauri)   │   │  (Rust)         │   │ (wasmtime, WASI p2)│  │
-│  └──────────────┘   │                 │   │  • tx-parser       │  │
-│                     │  • group state  │   │  • chain-connector │  │
-│                     │  • DKG / sign   │   │  • backup-provider │  │
-│                     │  • roster       │   └────────────────────┘  │
-│                     │  • policy       │                           │
-│                     └──┬──────────┬───┘                           │
-│                        │          │                               │
-│           ┌────────────▼──┐   ┌───▼─────────────────┐             │
-│           │ Signer backend│   │ Transport           │             │
-│           │ (software /   │   │ Noise sessions,     │             │
-│           │  ESP32 / USB) │   │ mailbox, push hints │             │
-│           └───────┬───────┘   └───┬─────────────────┘             │
-│                   │               │                               │
-│           ┌───────▼───────┐       │                               │
-│           │ Secure HW     │       │                               │
-│           │ (StrongBox,   │       │                               │
-│           │  Secure       │       │                               │
-│           │  Enclave, TPM)│       │                               │
-│           └───────────────┘       │                               │
-└───────────────────────────────────┼───────────────────────────────┘
-                                    │
-                 peers directly, or via untrusted mailbox relays
-```
+### Setting up the group key
 
-The **treasury core** is one Rust crate tree, shared across all clients. Mobile apps reach it through UniFFI bindings (Kotlin and Swift). The desktop app is a Tauri shell, or a native UI later. Embedded targets use a `no_std` subset that contains only the signer backend.
+<img src="docs/screens-key-setup.svg" alt="Three phone screens: a group chat with a Start key setup button, setup running while Juma is away, and the finished key with six words to compare." width="100%">
 
-Crate layout we're aiming for:
+You tap once. After that the phones do the work, with no more prompts to approve.
 
-```
-treasury-core/          # group state machine, roster, policy, envelopes (no I/O)
-treasury-frost/         # generic FROST wrapper over frost-core ciphersuites
-treasury-transport/     # Noise sessions, mailbox protocol, peer discovery
-treasury-plugins/       # wasmtime host, WIT bindings, approval checks
-treasury-store/         # encrypted local storage, backup tiers
-treasury-signer/        # SignerBackend trait + software/embedded/USB impls
-treasury-ffi/           # UniFFI surface for Android/iOS
-apps/desktop, apps/android, apps/ios, firmware/esp32
-```
+The status card is the same everywhere in the app. Every member is a stone, and their stone lights up when their part is done. The small text shows which state in the code each card stands for.
 
----
+<img src="docs/component-key-status.svg" alt="Six versions of the key setup status card: waiting for people, round 1, waiting for Juma, round 2, group key ready, and setup stopped." width="100%">
 
-## 5. Cryptographic core: generic FROST
+### Paying for something
 
-### 5.1 Making the library generic
+<img src="docs/screens-payment.svg" alt="Three phone screens: a payment request in the chat, the review screen with a fingerprint, and the chat after three approvals." width="100%">
 
-`frost-core` already does the heavy lifting: every ciphersuite crate is `frost_core` specialized to a `Ciphersuite` type. Our job is to stop the ciphersuite from leaking into the rest of the app, because the app must handle groups on different curves side by side.
+### Notifications
 
-The pattern that has worked well:
+<img src="docs/screens-notifications.svg" alt="Android notification shade with an ongoing key setup notification, an iPhone lock screen with a Live Activity, and an iPhone with the Dynamic Island open." width="100%">
 
-```rust
-/// Internal code is generic over C.
-pub struct Group<C: frost_core::Ciphersuite> {
-    pub id: GroupId,
-    pub params: GroupParams,              // t, n, chain binding, policy
-    pub roster: Roster,                   // username -> Identifier<C> -> device keys
-    pub public: frost_core::keys::PublicKeyPackage<C>,
-    pub share: Option<SealedKeyPackage>,  // encrypted at rest; see §10
-}
+Android and iPhone have different rules for apps that work in the background, so Jifya does this differently on each.
 
-/// The boundary the rest of the app sees: an enum, so storage,
-/// FFI and the network layer never need to be generic.
-pub enum AnyGroup {
-    Ed25519(Group<frost_ed25519::Ed25519Sha512>),
-    Secp256k1Tr(Group<frost_secp256k1_tr::Secp256K1Sha256TR>),
-    Secp256k1(Group<frost_secp256k1::Secp256K1Sha256>),
-    P256(Group<frost_p256::P256Sha256>),
-}
-```
-
-All the protocol logic (DKG state machine, signing state machine, repair) is written once against `C: Ciphersuite`. `AnyGroup` dispatches with a macro. The wire format tags every envelope with a `suite_id` byte so that a P-256 commitment can never be fed into an Ed25519 session. Each ciphersuite's context string also guards against this, but we want the error to show up early and clearly.
-
-Things that differ per ciphersuite and need a small trait of our own on top of `Ciphersuite`:
-
-- **Key tweaking.** Some decentralized finance networks require the group key to be tweaked (for example with a commitment to alternative spending scripts), and that tweak has to be applied consistently at signing time. `frost-secp256k1-tr` handles this, but our signing API must carry an optional tweak input (such as a script merkle root) through to it.
-- **Verifying-key encoding expected by the network** (x-only 32 bytes for the `-tr` suite, compressed SEC1 for other secp256k1 and P-256 uses, 32-byte Edwards point for Ed25519).
-- **Address derivation.** This belongs to the network plugin, not to the core. The core only exports the encoded key.
-
-### 5.2 Which ciphersuite reaches which network
-
-This table is the honest version of "manage anything":
-
-| Ciphersuite | Signature produced | Works natively with | Doesn't work natively with |
-|---|---|---|---|
-| `frost-ed25519` | Standard Ed25519 (RFC 8032 compatible) | Decentralized finance networks whose accounts verify plain Ed25519 | Networks that expect hierarchical (HD) key derivation from one master key (FROST keys are not HD-derived) |
-| `frost-secp256k1-tr` | x-only Schnorr over secp256k1, with key tweaking | Decentralized finance networks whose scripts verify this x-only Schnorr variant | Account or output types that accept only ECDSA |
-| `frost-secp256k1` | Schnorr over secp256k1 with the RFC 9591 hash, **not** the x-only variant | Smart-contract accounts that verify it; custom protocols | Networks that need the x-only variant (use `-tr`); ECDSA-only accounts |
-| `frost-p256` | Schnorr over P-256 | Custom verifiers, some enterprise PKI uses | Anything that expects ECDSA P-256 (WebAuthn, passkeys, most HSM-backed systems) |
-
-Takeaways:
-
-- For networks that verify the x-only Schnorr variant, the ciphersuite is `frost-secp256k1-tr`, not `frost-secp256k1`. The two produce different signatures. We support both, but a network plugin must refuse a group with the wrong suite.
-- For decentralized finance networks whose ordinary accounts verify only ECDSA, the route is a **smart-contract account**. The contract verifies the Schnorr signature, either with a known trick that reuses the network's built-in signature-recovery function to check a secp256k1 Schnorr signature cheaply, or through an account-abstraction validator. That is a plugin plus a one-time contract deployment, not a core change.
-- `frost-p256` is mostly useful for non-blockchain systems where we control the verifier: signed payment instructions to a custodian, internal approvals, or enterprise integrations.
-
-A group is created for one ciphersuite. A treasury that holds assets on two networks with different signature schemes is two groups with the same roster. The UI shows them as one treasury.
-
-### 5.3 Identifiers and usernames
-
-`frost-core` identifiers are scalars of the ciphersuite's field, not a fixed-width integer. You can build one from a `u16` (`Identifier::try_from(n)`) or hash arbitrary bytes into one (`Identifier::derive(&[u8])`).
-
-We use `derive`, with domain separation:
-
-```rust
-let id = Identifier::<C>::derive(
-    &[b"treasury/v1/id", group_id.as_bytes(), username_canonical.as_bytes()].concat()
-)?;
-```
-
-Why derive rather than hand out numbers:
-
-- Anyone can recompute the identifier from the group id and username, so there is no allocator to agree on and no race when two people join at once.
-- The username is cryptographically tied to the identifier. The identifier feeds into every Lagrange coefficient and into the binding-factor computation in every signing round, so a signature share produced under one identity cannot be replayed as another member's.
-- The group id is mixed in, so the same username gets unrelated identifiers in different groups.
-
-Username canonicalization (NFKC, lowercase, a restricted character set) happens *before* hashing and is fixed by protocol version. Changing it later would change identifiers.
-
-**A note on "making the username part of the signed message".** The message that FROST signs has to be *exactly* the bytes the network will verify, such as the network's transaction signing hash or serialized message. Add anything to it and the network rejects the signature. So the username binding is done in three other places, which together give the property we want:
-
-1. In the FROST math itself, through the identifier, as described above.
-2. In the **signing session transcript**. Every round-1 and round-2 envelope signs over `(group_id, session_id, username, identifier, sighash, plugin_hash, proposal_hash)`, so a member's approval is recorded against a specific username and transaction.
-3. In the **roster**, which every member signs at the end of DKG and which maps username → identifier → device key.
-
-Result: an attacker with a stolen device key can send envelopes that look like they came from Alice. But without Alice's signing share they cannot produce a valid share, and without `t` shares they cannot produce a group signature. The device key gives you a voice in the conversation, not a vote.
-
----
-
-## 6. Device identity
-
-### 6.1 The device identity key
-
-Each install generates a **Device Identity Key (DIK)** inside the best secure hardware available, marked non-exportable and excluded from backups. Because it can't move, a new phone means a new DIK, and the group finds out (section 6.3).
-
-One correction to the original plan: **the DIK cannot be Ed25519 on most secure hardware.** Android StrongBox requires only P-256 for EC keys and does not support Curve25519. The iPhone Secure Enclave also offers only P-256. The Android TEE (KeyMint 2, Android 13 and later) does support Ed25519, but the TEE is a weaker tier than StrongBox.
-
-So the DIK is **algorithm-agile**:
-
-| Platform | DIK algorithm | Where it lives | Attestation |
-|---|---|---|---|
-| Android with StrongBox | ECDSA P-256 | StrongBox | Android key attestation (`STRONGBOX`) |
-| Android without StrongBox, API 33+ | Ed25519 or P-256 | TEE | Key attestation (`TRUSTED_ENVIRONMENT`) |
-| iOS / iPadOS | ECDSA P-256 | Secure Enclave | App Attest (optional) |
-| macOS (Apple silicon / T2) | ECDSA P-256 | Secure Enclave | — |
-| Windows / Linux with TPM 2.0 | ECDSA P-256 | TPM | TPM quote (optional) |
-| Desktop without secure HW | Ed25519 | OS keychain, software | none: flagged as "software device" |
-| ESP32 | Ed25519 or P-256 | Encrypted flash / eFuse-derived key | Secure-boot measurement (custom) |
-
-The envelope format carries `(dik_alg, dik_pub)`, and verifiers accept the algorithms in the group's policy. A high-security group can require attested StrongBox or Secure Enclave keys and reject software devices outright.
-
-The DIK never touches the network handshake directly. Noise wants X25519 (section 11), so each device also creates an **X25519 transport key** in software and has the DIK sign a short certificate for it (`transport_pub, created_at, expires_at`). Rotating the transport key is cheap and needs no human involvement. Rotating the DIK is an identity event.
-
-### 6.2 Envelopes
-
-Everything a device sends is an envelope:
-
-```rust
-pub struct Envelope {
-    pub version: u8,
-    pub suite_id: u8,               // FROST ciphersuite, or 0 for non-FROST messages
-    pub group_id: GroupId,
-    pub session_id: Option<SessionId>,
-    pub sender_username: Username,
-    pub sender_identifier: Vec<u8>, // serialized Identifier<C>
-    pub kind: EnvelopeKind,         // Dkg1, Dkg2, Commit, SigShare, Proposal, Roster, PluginApproval, Repair...
-    pub seq: u64,                   // per-sender, per-group monotonic counter
-    pub body: Vec<u8>,              // canonical encoding (postcard or CBOR deterministic)
-    pub dik_alg: DikAlg,
-    pub dik_pub: Vec<u8>,
-    pub sig: Vec<u8>,               // DIK signature over a domain-separated hash of all fields above
-}
-```
-
-Rules:
-
-- The signature covers a hash of every field above it. Use BLAKE3 or SHA-256 with a domain tag, and keep the choice fixed for each protocol version.
-- `seq` prevents replays and lets peers spot missing messages.
-- The envelope is signed *and* sent over an encrypted channel. The signature gives non-repudiation inside the group, so we know who approved what. The channel gives confidentiality. Some bodies, such as DKG round-2 packages, are also encrypted end-to-end to the recipient, because they may pass through relays.
-
-### 6.3 First contact and device changes
-
-**First contact** works like Signal's safety-number check. Alice shows a QR code, Bob scans it, and the QR carries Alice's username, DIK public key, transport certificate and a short-lived invite token. If they're not in the same room, Alice sends a deep link over any messenger instead (section 8.1). Then they compare a short verification phrase over a call. The client records *how* each contact was verified (in person, by video call, or via a link only), and the roster shows that next to each member.
-
-**Device change.** Bob gets a new phone. The new phone has a new DIK. Bob's old phone may be gone, so we can't count on it to vouch for the new one. The flow:
-
-1. Bob's new device announces `DeviceRotation { username, new_dik, reason }`.
-2. Every peer shows a prominent "Bob's device changed" warning, the way Signal shows a changed safety number.
-3. The new DIK is accepted into the roster only after `t` other members (or `n-1`, depending on policy) sign a `RosterUpdate` approving it. Each of them is encouraged to verify Bob out of band first.
-4. A cooldown (24h by default for high-value groups) runs before the new device can take part in signing. During the cooldown any member can veto. This is the main defence against someone hijacking a member's identity through social engineering.
-5. If Bob's old device is still alive, it can sign the rotation itself, which skips the cooldown.
-
-A device rotation does **not** give Bob his share back. That's a separate step (section 10.3), and it's deliberately gated behind the approved roster update.
-
----
-
-## 7. Group lifecycle
-
-```
- invite ──► DKG (all n online) ──► roster signed ──► ACTIVE ──► sign / repair / rotate devices
-                                                       │
-                                                       └──► MIGRATING ──► new group ACTIVE ──► old group RETIRED
-```
-
-### 7.1 Creating a group
-
-The initiator chooses a ciphersuite (usually picked for them by the network plugin), `t`, `n`, the policy tier (section 12) and the initial plugin set. They then invite members.
-
-### 7.2 Invites and deep links
-
-An invite payload looks like this:
-
-```
-InvitePayload {
-  v: 1,
-  group_id, suite_id, t, n,
-  initiator: { username, dik_alg, dik_pub, transport_cert },
-  relay_hints: [ ... ],      // optional mailbox addresses
-  invite_secret: [u8; 16],   // single-use, expires
-  expires_at,
-}
-```
-
-It is encoded as deterministic CBOR, then **base64url without padding**, and wrapped in a URL:
-
-```
-treasury://join/<base64url>                        (custom scheme)
-https://join.<your-domain>/#<base64url>            (universal link / app link; payload stays in the fragment, so it never reaches a server)
-```
-
-QR codes should use the alphanumeric mode where possible for density. If they need more room, bech32m with an `invite1` prefix gives an all-uppercase alphanumeric form and a checksum. That's useful when people read codes aloud, but base64url is fine for links.
-
-The invite secret proves the joiner had the invite. It is **not** what authenticates them. Authentication comes from the out-of-band DIK check, so a leaked link only lets an attacker *ask* to join, and members still see an unverified device.
-
-### 7.3 DKG
-
-We use the `frost-core` DKG (`keys::dkg::part1/part2/part3`). All `n` members must be online for it. That is a property of this DKG, not something we can engineer away. So the UX goal is to make the period when everyone must be online short and automatic.
-
-Requirements the DKG imposes, which we have to meet:
-
-- **Round-1 packages must be broadcast consistently.** Every member has to receive the *same* round-1 package from every other member. If a malicious member sends different commitments to different people, the result can be a broken or attacker-influenced key. `frost-core` assumes you provide this guarantee. We do it with an **echo round**: after collecting round-1 packages, each member signs and sends `hash(sorted round-1 packages)`. Part 2 doesn't proceed until all `n` echoes match.
-- **Round-2 packages must be confidential and authenticated** point-to-point. Each one is encrypted to the recipient's transport key (HPKE-style X25519 + ChaCha20-Poly1305 with BLAKE2s/BLAKE3 for the KDF), placed inside a DIK-signed envelope, and sent over Noise. This way a mailbox relay sees only ciphertext.
-- **Abort on any inconsistency**, and show *who* misbehaved where possible. `frost-core` reports culprits on a bad round-2 share.
-
-The flow on a phone:
-
-1. Members accept the invite. The app shows "Waiting for 3 of 5 members…".
-2. When all `n` are present, the initiator sends `DkgStart`. On Android each client starts a **foreground service** with a visible notification ("Creating your shared treasury key…"). On iOS the app must be in the foreground (see section 13.2). We show a full-screen "keep this open, about 30 seconds" view.
-3. Part 1 → echo → part 2 → part 3 run without any taps. On a good connection the whole thing takes seconds.
-4. Every member displays the resulting group key fingerprint as a short word list and an identicon. Members compare these visually, which catches DKG-layer bugs and attacks that the echo round somehow missed.
-5. Every member signs the final **roster** (usernames, identifiers, DIKs, the `PublicKeyPackage` hash, policy, approved plugin hashes). The group becomes ACTIVE only when all `n` roster signatures are present.
-
-If anyone drops out mid-DKG, the session times out (60s per round by default) and restarts from part 1 with fresh randomness. Never resume a DKG from a partial state.
-
-### 7.4 Signing
-
-```
-Proposal ──► each member independently parses & computes sighash via plugin
-         ──► member approves (biometric) ──► round 1 commitment
-         ──► coordinator builds SigningPackage once t commitments are in
-         ──► round 2 signature shares ──► aggregate ──► verify ──► broadcast via connector
-```
-
-The key steps in more detail:
-
-1. **Proposal.** Any member creates a proposal: the raw unsigned transaction (or a partially signed transaction format), the network plugin id and hash, plus any context the parser needs. On some networks, for example, the signing hash commits to the amount and locking script of every input being spent, so that previous-output data must be included.
-2. **Independent verification.** *Every* approving device runs the approved parser plugin on the raw transaction itself. It renders the UI from the parser's output and computes the sighash locally. A device never trusts a sighash computed by the proposer or coordinator. This is the most important rule in the signing design: **what you see is computed from the same bytes as what you sign, on your own device.**
-3. **Approval.** The member reviews the screen and confirms with biometrics or a PIN. That unlocks the hardware-wrapped share (section 10.1).
-4. **Round 1.** The device generates nonces and commitments (`round1::commit`). It holds the nonces **in memory only**, bound to this session id, and never writes them to disk. If the app is killed, the commitment is abandoned and a new one is made. Nonce reuse is the one way to lose a share through signing, and we design so it cannot happen, even at the cost of extra round trips.
-5. **Coordination.** The proposer is the default coordinator, but any member can take over. Once `t` commitments arrive, the coordinator builds the `SigningPackage` and sends it out. Before signing, each signer checks that the package's message equals *its own* locally computed sighash and that the commitment set includes its own commitment unchanged.
-6. **Round 2 and aggregation.** Signers send shares back, and the coordinator aggregates with cheater detection on. The result is verified against the group key *before* broadcast.
-7. **Unresponsive signers.** If someone commits but never sends their share, the coordinator retries with a different subset of `t` and *fresh* commitments for everyone. This is the ROAST idea in simplified form. With small groups a simple retry policy is enough. Large groups can get proper ROAST later.
-
-Policy hooks run before step 3: spending limits per period, allowlisted destinations, time locks ("transactions over X wait 48h"), and stricter thresholds for large amounts. Two caveats apply. A threshold baked into FROST can't change per transaction, so "stricter threshold" means *social* policy that honest clients enforce. And for real enforcement it means a separate higher-threshold group, or network-level scripts (script-based spending conditions, contract wallets).
-
----
-
-## 8. Membership changes
-
-### 8.1 Migration to a new group (the v1 approach)
-
-To add or remove members, or to change `t`:
-
-1. Run a fresh DKG with the new roster, producing group B.
-2. The old group A signs transactions sending all assets to group B's addresses. This needs `t` approvals under A's rules.
-3. When group A shows a zero balance on every connected network, it is marked RETIRED. Its shares are deleted after a grace period.
-
-This approach is network-agnostic, simple to reason about, and removes old members' shares from the picture completely. Its costs: transaction fees, a new address that counterparties must learn, and a short window where assets are in flight. The migration wizard handles the bookkeeping. It produces a "migration plan" with one transfer per asset and tracks confirmations.
-
-### 8.2 Share refresh (later)
-
-`frost-core` includes a `refresh` module that re-randomizes shares *without changing the group key*. It can also drop participants. Refresh keeps the same address, which matters for things like donation pages or payment channels. Two caveats:
-
-- Adding new members while keeping the same key isn't directly supported in a clean way. Migration stays the answer for growth.
-- After a refresh that removes someone, their *old* share is useless only if the remaining members actually delete their old shares. A removed member who colludes with enough members who kept old shares could still sign with the old key, and since the key didn't change, that still controls the funds. With migration, that risk is gone once the funds have moved.
-
-Recommendation: migration for every roster change in v1. Offer refresh as an option for "same people, fresh shares" hygiene, for example on a yearly schedule or after a device scare.
-
----
-
-## 9. Plugins (`wasm32-wasip2`)
-
-### 9.1 Why components
-
-`wasm32-wasip2` and the component model give us typed interfaces (WIT), capability-based sandboxing and one binary that runs on every desktop and mobile host. A plugin gets only the imports the host chooses to link, which is exactly the property we want for code that sits between a user and their money.
-
-Host runtime: **wasmtime**, with fuel metering and memory limits per call. On iOS, JIT is not allowed for App Store apps, so we run wasmtime's Pulley interpreter, or precompile components ahead of time when we ship them. Either way, plan for interpreted performance on iOS: parsers are small, so this is fine.
-
-### 9.2 Plugin worlds
-
-There are three worlds, with deliberately different capabilities:
-
-```wit
-package treasury:plugin@0.1.0;
-
-interface types {
-  record asset { chain: string, id: string, symbol: string, decimals: u8 }
-  record amount { asset: asset, value: string }      // decimal string, no floats
-  variant ui-element {
-    heading(string),
-    field(tuple<string, string>),                    // label, value
-    amount(amount),
-    address(tuple<string, string>),                  // label, encoded address
-    warning(string),
-    danger(string),                                  // red, requires extra confirmation
-    raw-hex(tuple<string, list<u8>>),                // collapsible
-    group(tuple<string, list<ui-element>>),
-  }
-  record parsed-tx {
-    summary: list<ui-element>,
-    details: list<ui-element>,
-    sighashes: list<list<u8>>,                       // what FROST must sign, one per input if needed
-    risk-flags: list<string>,
-  }
-}
-
-/// Pure: no network, no clock, no filesystem, no randomness.
-world tx-parser {
-  use types.{parsed-tx};
-  export parse: func(raw: list<u8>, context: list<u8>, group-key: list<u8>) -> result<parsed-tx, string>;
-  export finalize: func(raw: list<u8>, signatures: list<list<u8>>) -> result<list<u8>, string>;
-  export derive-address: func(group-key: list<u8>, params: list<u8>) -> result<string, string>;
-}
-
-/// Talks to the outside world. Never sees shares or the approval flow.
-world chain-connector {
-  import wasi:http/outgoing-handler@0.2.0;
-  export balances: func(address: string) -> result<list<types.amount>, string>;
-  export fetch-context: func(raw: list<u8>) -> result<list<u8>, string>;   // e.g. previous outputs being spent
-  export broadcast: func(signed: list<u8>) -> result<string, string>;
-}
-
-/// Stores and fetches opaque, already-encrypted blobs.
-world backup-provider {
-  import wasi:http/outgoing-handler@0.2.0;
-  export put: func(key: string, blob: list<u8>) -> result<_, string>;
-  export get: func(key: string) -> result<list<u8>, string>;
-}
-```
-
-Design notes:
-
-- **The parser is pure and deterministic.** It runs on every approver's device, and all of them must agree on the sighash. No WASI imports are linked except perhaps `wasi:random` stubbed to fail. If two devices compute different sighashes from the same bytes, signing aborts loudly.
-- **Parser and connector are separate on purpose.** The connector can lie about balances or fee rates, but it can't change what you see or what you sign. The worst it can do is refuse to broadcast or feed the parser bad context. On networks whose signing hash commits to the inputs being spent, bad context makes the signature invalid, so the transaction fails rather than doing something you didn't approve.
-- **The UI is declarative data, not HTML.** Plugins return a small set of `ui-element`s that each client renders natively. That keeps plugins from drawing fake "Approve" buttons or hiding text with CSS. `danger` elements force a second confirmation.
-- **Backup providers only ever see ciphertext.** The host encrypts before calling `put` (section 10).
-
-### 9.3 Gating and approval
-
-A plugin is identified by `blake3(component_bytes)`. A group's roster lists approved plugin hashes per world. A plugin runs inside a group only if its hash is in that list.
-
-- **Curated plugins** are signed by the project's release key. The roster can approve them with the normal policy (for example `t` member signatures).
-- **Community or custom plugins** need **all `n` members** to sign a `PluginApproval` envelope naming the exact hash, as you specified. The client shows the source URL, the reproducible-build attestation if one exists, and a clear "this is unaudited code" warning.
-- Updating a plugin means a new hash, so a new approval. Groups can pin versions forever.
-- Optionally, approval can be signed by the **group key itself** (a FROST signature over the plugin hash). That gives a single compact proof which a server variant or a hardware signer can check without knowing the roster.
-
-### 9.4 What about hardware signers?
-
-An ESP32 can't run wasmtime comfortably, and it shouldn't have to. For embedded signers the phone or desktop runs the parser, and the device receives a **compact summary** alongside the sighash: destination, amount, fee. A small built-in display shows it. This is weaker than independent parsing, so it's the fallback. The stronger option is a firmware-native parser for the one or two networks that device supports. Ledger and Trezor work the same way, and we don't need to reinvent that.
-
----
-
-## 10. Storage, backup and recovery
-
-### 10.1 What is secret and what isn't
-
-This is the area most likely to be misunderstood, so here it is spelled out:
-
-| Item | Secret? | Notes |
+| | Android | iPhone |
 |---|---|---|
-| `PublicKeyPackage` (group key + all verifying shares) | No | Back up anywhere. Losing it is an inconvenience: any member can resend it. |
-| Roster, policy, plugin approvals | No (but integrity matters) | Signed. Back up anywhere. |
-| Device Identity Key | Yes | Never leaves secure hardware. Never backed up, by design. |
-| Transport key | Yes, low value | Regenerated freely. |
-| **`KeyPackage` / signing share** | **Yes** | The only thing that can approve spending. |
-| Signing nonces | Yes | Memory only, single use. |
+| **What you see** | An ongoing notification, with the pot in your status bar | A Live Activity on the lock screen and in the Dynamic Island |
+| **What runs behind it** | A foreground service, only while your phone has work to do | A continued processing task on iOS 26 and later. On older versions, the app picks up when you open it |
+| **The catch** | From Android 15, this type of service gets [6 hours in every 24](https://developer.android.com/develop/background-work/services/fgs/timeout) | The system [can stop the task](https://developer.apple.com/documentation/backgroundtasks/performing-long-running-tasks-on-ios-and-ipados), and a Live Activity doesn't keep an app running |
+| **How we deal with it** | Do one step, save it, stop, and wake up when a message arrives | The same |
 
-The signing share can't live *inside* StrongBox or the Secure Enclave, because those chips can't run FROST arithmetic. Instead:
+Saving after every step is what lets a setup last for days. It also means a phone that restarts halfway carries on where it left off.
 
-- The share is encrypted with an **AES-256-GCM wrapping key** held in secure hardware: StrongBox AES, or the Secure Enclave plus a Keychain key with `kSecAccessControlBiometryCurrentSet` or the equivalent.
-- The wrapping key requires user authentication on each use (biometric or device PIN, with a short validity window so one confirmation covers both signing rounds).
-- The share is decrypted into memory only for the duration of a signing round, then zeroized (`zeroize` crate, `Secret` wrappers).
-
-So a compromised phone still loses its share to an attacker who can run code while the user authenticates. Secure hardware raises the bar a lot, but it isn't magic. That's exactly why the threshold exists.
-
-### 10.2 Backup tiers
-
-Groups pick a tier at creation. Each member can go stricter than the group default, but not looser.
-
-**Tier 0: public state only (always on).** The `PublicKeyPackage`, roster and policy go into the platform's normal app backup (Google backup / iCloud). Restoring them gives you a read-only view of the treasury: balances, history, who's who. It cannot sign anything.
-
-**Tier 1: cloud-escrowed share (convenience, low value).** For small groups who prefer convenience. The share is encrypted and stored in the platform's **end-to-end encrypted** store, not plain app backup:
-- iOS: iCloud Keychain item with `kSecAttrSynchronizable`. This is end-to-end encrypted with the device passcode involved. With Advanced Data Protection it's stronger still.
-- Android: Block Store with end-to-end encryption (which requires a screen lock), or Google Password Manager passkey-style sync.
-
-Restore on a new phone of the same platform family brings the share back with no help from anyone. The honest trade-off: **the member's cloud account becomes part of the security boundary.** If `t` members are on Tier 1 and an attacker phishes `t` cloud accounts, the treasury falls. The client warns about this and the group policy can cap how many Tier-1 members a group may have (for example, at most `t-1`).
-
-**Tier 2: no share backup, repair from the group (default).** Nothing secret leaves the device. Losing the device means repairing the share with help from `t` other members (section 10.3). This gives the "no seed phrase" experience without making any cloud provider a single point of failure.
-
-**Tier 3: custom backup provider (critical ops).** Through a `backup-provider` plugin: a company S3 bucket, a self-hosted server, an HSM, a safe-deposit USB key. The share is encrypted under a key derived from a separate backup secret, for example a hardware key or a passphrase held by the organization's security team. The plugin never sees plaintext.
-
-### 10.3 Recovery without a seed phrase: share repair
-
-`frost-core` includes the **Repairable Threshold Scheme** (`keys::repairable::repair_share_part1/2/3`). With it, any `t` members can help a member who lost their share rebuild it. None of the helpers learns the lost share, and the group key doesn't change.
-
-The flow:
-
-1. Bob's new device completes the **device rotation** (section 6.3): roster update approved, cooldown passed.
-2. Bob requests repair. The app picks `t` online helpers, or Bob chooses them.
-3. Helpers each run `repair_share_part1` and send their per-helper deltas to the other helpers, encrypted end-to-end. They then run `part2` and send the result to Bob, over his *new* transport key as certified by his *new, roster-approved* DIK.
-4. Bob runs `part3`, gets his signing share, and checks it against his verifying share in the `PublicKeyPackage`. That check is why Tier 0 backup matters: it lets Bob confirm the repair is correct without trusting the helpers.
-5. The share is wrapped under the new device's hardware key. Done.
-
-Each helper's app does this automatically after a single "Help Bob recover?" confirmation, run as a foreground task like DKG.
-
-Rules that keep repair from becoming an attack path:
-
-- Repair is only possible to a DIK that the roster already approved. Otherwise the attack is simply "pretend to be Bob, get his share".
-- The cooldown and veto from section 6.3 apply.
-- If fewer than `t` members remain, repair is impossible, and so is spending. Groups should choose `t` and `n` with that in mind: the app recommends `n ≥ t + 2` so that two losses are survivable.
+The icons are ready to use: [`icon-app.svg`](docs/icon-app.svg), and the one-colour [`icon-notification.svg`](docs/icon-notification.svg) (white) and [`icon-notification-dark.svg`](docs/icon-notification-dark.svg).
 
 ---
 
-## 11. Networking
+## Knowing who is who
 
-### 11.1 Signal or Noise?
+<img src="docs/screens-verify.svg" alt="Three phone screens: Amina shows her QR code, Baraka scans it, and his phone shows a safety number with Amina's username linked to her device key and FROST identifier." width="100%">
 
-Using the Signal protocol through **libsignal** has two practical problems:
+To the computer, Amina is a long string of letters and numbers. Nobody should have to recognise a friend that way, so Jifya uses usernames and does the matching for you.
 
-- libsignal is **AGPL-3.0**. That's compatible with an open-source AGPL app. It rules out a proprietary or permissively licensed client, and it affects the server variant.
-- Signal publishes libsignal mainly for its own clients. It isn't on crates.io as a supported general-purpose library, and the API changes with Signal's needs. Using it means vendoring and tracking a moving target.
+Behind every username there are three things:
 
-So the default is **Noise**, plus a small amount of our own design to cover what Signal gives you for free:
+| What | What it's for | Who can see it |
+|---|---|---|
+| **FROST identifier** | Amina's place in the group. It's worked out from her username, so every phone gets the same answer | Everyone in the group |
+| **Device key** (Ed25519) | Proves a message came from Amina's phone. A new phone has a new key | The public half: everyone in the group. The private half: only her phone |
+| **Key share** | Her part of the group key. It's what approves a payment | Only her phone. It's never shown, sent or put in a QR code |
 
-- **Handshake:** `Noise_XX_25519_ChaChaPoly_BLAKE2s` for first contact. `Noise_IK_25519_ChaChaPoly_BLAKE2s` once the peer's static key is known from the roster. Static keys are the X25519 transport keys, each certified by a DIK.
-- **Library:** `snow` (Rust) is mature and widely used.
-- **Asynchronous delivery:** Noise is a live-session protocol, so for offline peers we add a **mailbox** layer. Messages are encrypted to the recipient's transport key with HPKE-style one-shot encryption, then stored with a relay until the recipient comes online. We accept that this gives weaker forward secrecy for queued messages than Signal's double ratchet. To compensate, transport keys rotate often (weekly by default), and queued messages are short-lived protocol messages, not long conversations.
-- If we later want ratcheting for async messages, the cleanest path is **MLS** (RFC 9420, the `openmls` crate, MIT-licensed). It fits groups naturally and gives forward secrecy and post-compromise security. This is a good v2 candidate.
+When you meet, you scan each other's codes, much like checking a safety number in Signal. The code holds a username and public keys, and nothing secret. If both phones show the same number, you know that `@amina` really is Amina's phone, and that nobody has slipped in between you. [ESP32 members](#esp32-members) do this too, with their own camera and screen.
 
-Signal the *app* still has a role. Deep-link invites sent over Signal work fine: the app is just a delivery channel for the QR payload.
+### When someone gets a new phone
 
-### 11.2 Transport and discovery
+<img src="docs/screens-new-phone.svg" alt="Three phone screens: a warning that Juma's phone key changed, his old and new keys side by side, and the group approving his new phone." width="100%">
 
-- **libp2p** (QUIC + TCP, with Noise already integrated) gives us NAT traversal (DCUtR hole punching), relays (circuit relay v2) and mDNS for same-network discovery. That's a lot of machinery, but writing NAT traversal by hand isn't a good use of time.
-- Peers find each other via addresses in the roster, mDNS on local networks, and **mailbox relays**.
-- A **mailbox relay** is any always-on node: a member's desktop, a Raspberry Pi at someone's home, or the optional server. Relays see only ciphertext plus routing metadata (recipient transport key hash, size, timing). Any member can run one, and a group can list several for redundancy.
+A new phone means a new device key, and everyone in the group sees that it changed. Usually it's just a new phone. Sometimes it's someone pretending to be Juma, so the group checks with him first.
 
-### 11.3 Mobile reality: notifications
-
-Phones can't keep long-lived connections in the background. To wake an app reliably you need **APNs on iOS** and **FCM on Android**, and both require a server that holds a push credential. A pure peer-to-peer design can't send a push notification by itself.
-
-Options, from most to least decentralized:
-
-1. **No push.** The app syncs when opened, and an Android foreground service is optional. Works, but "please approve this payment" can sit unseen for hours.
-2. **UnifiedPush on Android** (user-chosen distributor, for example a self-hosted ntfy). This gives decentralized push for Android users who want it.
-3. **A minimal push relay** that we or the group operates. It receives `{push_token, opaque_wakeup}` and forwards it. The wake-up carries no content: it says only "you have mail at your mailbox". The relay learns that *someone* wanted to wake *some device*, and nothing else.
-
-v1 ships options 1 and 3, with option 2 on Android. The push relay is part of the "server variant" (section 15) but is useful even for otherwise peer-to-peer groups.
+Once enough members have approved, there's a waiting period in which anyone can still object. Then their phones help Juma's new one rebuild his share. None of them learns what it is.
 
 ---
 
-## 12. Security tiers and policy
+## Architecture
 
-Groups choose one tier. It sets defaults across the system:
+### The big picture
 
-| | **Casual** | **Standard** | **Critical** |
-|---|---|---|---|
-| Example | Friends' trip fund | Community org, small DAO | Company reserve, large DAO |
-| Device requirements | Any, software allowed | Hardware-backed DIK (TEE+) | Attested StrongBox / Secure Enclave / TPM / dedicated signer |
-| Share backup | Tier 1 allowed for all | Tier 1 for at most `t-1` members | Tier 2 or 3 only |
-| Device rotation | `t` approvals, no cooldown | `t` approvals, 24h cooldown | `n-1` approvals, 72h cooldown |
-| Plugins | Curated | Curated | Curated, pinned versions |
-| Large-tx delay | none | optional | required above limit |
-| Recommended `t`/`n` | 2/3 | 3/5 | 4/7 or higher |
+```mermaid
+flowchart LR
+    subgraph group["The group: every member holds 1 share"]
+        A["Amina's phone"]
+        B["Baraka's phone"]
+        J["Juma's phone"]
+        E["@duka<br/>ESP32 at the shop"]
+    end
+    R["Relay<br/>stores and forwards<br/>holds no shares"]
+    N["Bitcoin network"]
 
-These are *client-enforced social policies* except where they coincide with cryptography (the threshold) or with network rules (time locks in network scripts or smart contracts). The document is honest about this in the UI too: "Your group agreed to a 48h delay on large payments. Honest apps enforce it; a member running modified software could ignore it, but they'd still need `t` signatures."
-
----
-
-## 13. Clients
-
-### 13.1 Common core
-
-The core is all Rust. UniFFI generates the Kotlin and Swift bindings. The core is a pure state machine: you give it events (received envelopes, user actions, timer ticks) and it returns effects (envelopes to send, UI updates, storage writes). That makes it easy to test, easy to fuzz and identical on every platform.
-
-### 13.2 Android
-
-- Secure hardware: Keystore with `setIsStrongBoxBacked(true)` where available, with fallback to the TEE. Key attestation is checked locally and shared with peers.
-- Protocol runs (DKG, signing rounds, repair helping) happen in a **foreground service** of type `dataSync`, or a better-fitting type as Android's foreground-service rules allow. It shows a notification and stops when the session ends.
-- App Links (`https://` verified domain) plus a custom scheme for invites.
-
-### 13.3 iOS
-
-- Secure Enclave for the DIK. Keychain with biometric access control for the share wrapping key.
-- **iOS does not allow arbitrary long-running background work.** DKG and repair are designed to complete in under a minute with the app in the foreground. Signing round 2 can finish within the short background window iOS gives after a push notification, but we don't rely on it. If the app is backgrounded mid-round, the commitment is abandoned and the round restarts.
-- Universal Links for invites. The payload goes in the URL fragment so the web server never sees it.
-
-### 13.4 Desktop
-
-- Tauri for v1. The core runs in the Rust process, and the webview only renders declarative UI.
-- TPM 2.0 (Windows/Linux) or Secure Enclave (Mac) where available. Otherwise the device is flagged as a "software device".
-- Desktops make natural mailbox relays and coordinators because they stay online.
-
----
-
-## 14. Hardware signers
-
-All signing goes through one trait, so phones, boards and USB devices are interchangeable:
-
-```rust
-pub trait SignerBackend<C: Ciphersuite> {
-    fn device_info(&self) -> DeviceInfo;                // model, attestation, capabilities
-    fn dkg_part1(&mut self, ctx: &DkgCtx) -> Result<dkg::round1::Package<C>>;
-    fn dkg_part2(&mut self, ctx: &DkgCtx, r1: &BTreeMap<Identifier<C>, dkg::round1::Package<C>>)
-        -> Result<BTreeMap<Identifier<C>, dkg::round2::Package<C>>>;
-    fn dkg_part3(&mut self, ctx: &DkgCtx, /* ... */) -> Result<PublicKeyPackage<C>>;
-    fn commit(&mut self, session: &SessionCtx) -> Result<round1::SigningCommitments<C>>;
-    fn sign(&mut self, session: &SessionCtx, pkg: &SigningPackage<C>, summary: &TxSummary)
-        -> Result<round2::SignatureShare<C>>;
-    fn repair_help(&mut self, /* ... */) -> Result<Delta<C>>;
-}
+    A <--> R
+    B <--> R
+    J <--> R
+    E <-- "Wi-Fi" --> R
+    A <-. "same Wi-Fi or nearby" .-> B
+    A -- "signed payment" --> N
 ```
 
-The share never crosses this boundary, so for an external device it never leaves the device. `TxSummary` is what a device with a screen shows before signing.
+Members talk to each other directly when they can, and through a relay when they can't. A member can be a phone or an ESP32, and both work the same way. The relay is like a post office: it keeps messages for people who are away. It can't open the locked ones and it can't spend anything. If it disappears, the money is still safe and the group can use another relay.
 
-**ESP32 family.** `frost-core` supports `no_std`, so FROST itself runs on these chips. The ESP32-S3 has the RAM and speed for it. Some newer variants (C6, H2, P4) add ECC acceleration for NIST curves, which helps P-256. Useful security features: secure boot v2, flash encryption, eFuse-protected keys and the HMAC peripheral, which can derive a storage key the firmware itself can't read out. None of these is a certified secure element. Treat an ESP32 as "a dedicated, offline, cheap signer with a small screen", which is a real improvement over a general-purpose phone for some members, not as a Ledger replacement. Connection: USB-CDC or BLE to the member's phone, which runs the parser and the network.
+### Inside the app
 
-**Raspberry Pi.** Good as an always-on mailbox relay and coordinator. Weak as a signer: there's no fused hardware root of trust, and the OP-TEE port for older Pis is meant for development, not production security. If a Pi signs, add a TPM 2.0 HAT and treat the device as Standard tier at best.
+```mermaid
+flowchart TB
+    UI["App screens<br/>Kotlin on Android, Swift on iPhone"]:::planned
+    FFI["Bindings (UniFFI)"]:::planned
+    subgraph core["Shared Rust core"]
+        OPS["frost-dkg-ops<br/>runs key setup and signing"]
+        TYPES["frost-dkg-types<br/>messages, identities, encryption"]
+        STORE["frost-store-ops<br/>saves progress on the phone"]:::partial
+    end
+    NET["Network<br/>relay and direct connections"]:::planned
+    BTC["Bitcoin<br/>reads and builds transactions"]:::planned
+    HW["Phone keystore<br/>locks the secrets"]:::planned
 
-**USB hardware keys.** Fixed-function keys (YubiKey PIV/OpenPGP/FIDO2) can't run FROST. They only produce ordinary signatures with keys they hold. Two realistic paths:
-- Use them as a **DIK or wrapping-key holder**: the share is encrypted under a key that the YubiKey's PIV ECDH or FIDO2 `hmac-secret` extension unlocks. That adds "something you have" to desktop signing without running FROST on the key.
-- Run FROST on **programmable** devices: an existing hardware wallet's app platform, a JavaCard with a custom applet (P-256 is feasible because JavaCard has EC primitives; Ed25519 is harder), or open hardware such as an ESP32/RP2350 board. Keep this in the research backlog. The trait above is the integration point.
+    UI --> FFI --> OPS
+    OPS --> TYPES
+    OPS --> STORE
+    STORE --> HW
+    OPS --> NET
+    OPS --> BTC
+
+    classDef planned stroke-dasharray: 5 5
+    classDef partial stroke-dasharray: 2 2
+```
+
+Solid boxes are in this repository. The dotted box, storage, is only partly built. Dashed boxes are planned. The core never touches the network or the disk itself. It asks for those through two Rust traits, `FrostAuthenticatedChannel` and `FrostDkgStorage`, so the same code can run on a phone, on a laptop or inside a test.
+
+### Key setup, step by step
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Amina
+    participant R as Relay
+    participant J as Juma
+
+    Note over A,J: Everyone has scanned everyone else's code
+
+    rect rgba(128,128,128,0.12)
+    Note over A,J: Round 1: public packages
+    A->>R: Round 1 package, signed by Amina's device key
+    Note over J: Phone is off
+    R-->>R: Keeps it for Juma
+    J->>R: Back online. What did I miss?
+    R->>J: Amina's package
+    J->>R: Round 1 package, signed by Juma's device key
+    R->>A: Juma's package
+    end
+
+    rect rgba(128,128,128,0.12)
+    Note over A,J: Echo: did we all get the same thing?
+    A->>R: Hash of every round 1 package
+    J->>R: Hash of every round 1 package
+    Note over A,J: Any difference stops the setup
+    end
+
+    rect rgba(128,128,128,0.12)
+    Note over A,J: Round 2: one locked package per person
+    A->>R: Locked so only Juma can open it
+    J->>R: Locked so only Amina can open it
+    R->>J: Amina's package for Juma
+    R->>A: Juma's package for Amina
+    end
+
+    Note over A,J: Each phone works out its own share and the group key
+```
+
+Round 2 packages are secret, even from the rest of the group. If they were posted openly in the chat, anyone could put the pieces together and rebuild the whole key. That's why each one is encrypted to a single person with [HPKE](https://www.rfc-editor.org/rfc/rfc9180) before it leaves the phone.
+
+*In the code today:* round 1, round 2 and the HPKE encryption. *Still to do:* the echo step, and signing round 1 with the device key.
+
+These are the states each phone moves through. It saves its state after each one, so it can stop anywhere and carry on later.
+
+```mermaid
+stateDiagram-v2
+    [*] --> InitCredentials
+    InitCredentials --> QueryMinMax: username chosen
+    QueryMinMax --> Round1: group size and threshold known
+    Round1 --> Round2: everyone's round 1 package is in
+    Round2 --> Part3: everyone's locked package is in
+    Part3 --> Finalized: share worked out
+    Finalized --> [*]
+```
+
+### Approving a payment
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Baraka asks
+    participant M as Members who approve
+    participant C as Any member's phone
+    participant N as Bitcoin
+
+    B->>M: Unsigned transaction
+    Note over M: Each phone reads it and shows<br/>the amount, address and fee
+    M->>C: Approve, with a one-time commitment
+    Note over C: Waits until enough members have approved
+    C->>M: The list of commitments
+    Note over M: Check that it's still the same transaction
+    M->>C: Signature share
+    Note over C: Joins the shares and checks the signature
+    C->>N: One ordinary Taproot signature
+```
+
+Two rules matter most here. Every phone works out what it's signing from the transaction itself, never from what another phone claims. And a one-time commitment is used exactly once, because using it twice would give away that member's share.
+
+### What each key does
+
+```mermaid
+flowchart LR
+    U["@amina"] --> ID["FROST identifier<br/>worked out from the username"]
+    ID --- S["Key share<br/>approves payments"]
+    U --> D["Device key, Ed25519<br/>signs her messages"]
+    U --> X["Encryption key, X25519<br/>opens packages sent to her"]
+    K["Phone keystore"] -. "encrypts at rest" .-> S
+    K -. "encrypts at rest" .-> D
+    K -. "encrypts at rest" .-> X
+```
+
+The secrets are stored encrypted, and the key that unlocks them stays inside the phone's keystore. They're only decrypted in memory for as long as they're needed, then wiped. Stealing a device key lets someone send messages as Amina, but it doesn't let them approve a payment.
+
+### How big can a group be?
+
+The plan is a limit of **1,000 members**. The amount of data grows roughly with the square of the group size, so large groups get heavy quickly.
+
+| Group | Each phone downloads during setup |
+|---|---|
+| 3 of 5 | about 2.4 KB |
+| 667 of 1,000 | about 22 MB |
+
+These numbers are worked out from real message sizes in a 2-of-3 test (282 bytes for round 1 and 288 bytes for each round 2 package). The largest group we've actually run has three members.
+
+Pick a threshold you can still reach if two people lose their phones. That means having at least two more members than you need: 3 of 5 rather than 2 of 3.
 
 ---
 
-## 15. Server variant
+## ESP32 members
 
-Some groups want an always-on node. The server variant is the same core in headless mode, and it can play these roles:
+<img src="docs/flow-esp32.svg" alt="Animation: a small ESP32 device called @duka and Amina's phone scan each other's codes. The ESP32 then makes the group key with everyone over Wi-Fi, shows a payment on its own screen, and adds its own approval when someone presses OK." width="100%">
 
-- **Mailbox relay + push relay** (section 11): sees only ciphertext.
-- **Coordinator**: assembles signing packages and retries with different subsets. It needs no share, and every signer checks its output independently.
-- **Network watcher**: runs connector plugins, alerts on incoming funds and confirmations.
-- **Optional member**: a server *can* hold a share, as a policy bot that automatically co-signs payments within rules. That makes it a real participant with real risk, and it is opt-in per group, never the default.
+An ESP32 can be a member of the group in its own right. It has its own username, its own keys and its own share. It gets online by itself, and no phone has to sit next to it.
 
-A server is never needed for safety. If it disappears, members fall back to direct peer-to-peer messaging and nobody loses funds. If it's malicious, the worst it can do is drop messages or leak metadata.
+To everyone else, it's just another member. It scans your code with its camera and shows you its own. It takes part in key setup, waits for people who are away, and shows payments on its screen for someone to approve. You could keep one at the shop or the community office, or give one to a member who doesn't have a smartphone. A group could even be made up entirely of these.
 
-Licensing note: if the server variant ever embeds AGPL code (for example libsignal), running it as a network service triggers the AGPL source-availability obligation. Choosing Noise/MLS keeps this simpler.
+> [!NOTE]
+> This is a design. The firmware hasn't been written, and nothing here has been tried on a real board yet.
+
+### What it shows
+
+<img src="docs/screens-esp32.svg" alt="Six small square screens: its QR code, scanning a code with the camera, comparing a safety number, key setup progress, a payment to approve, and a warning that a member's key changed." width="100%">
+
+### Phone or ESP32?
+
+| | Phone | ESP32 |
+|---|---|---|
+| **Its place in the group** | One member, one share | One member, one share |
+| **Checking people** | Phone camera and screen | Its own camera and screen |
+| **Getting online** | Mobile data or Wi-Fi | Wi-Fi |
+| **Approving** | Fingerprint, face or PIN | PIN and the OK button |
+| **Keeping secrets** | Encrypted by the phone's keystore | Encrypted flash, unlocked by a key burned into the chip |
+| **Chat** | Full chat | Requests and alerts only |
+
+### Inside the device
+
+```mermaid
+flowchart TB
+    subgraph hw["ESP32-S3 device"]
+        CAM["Camera<br/>reads QR codes"] --> ID["Who is who<br/>usernames and keys"]
+        ID --> LCD["Screen<br/>QR, progress, payments"]
+        BTN["Buttons<br/>back, up, down, OK"] --> CORE
+        ID --> CORE["Jifya core in Rust<br/>key setup and signing"]
+        TX["Reads the payment<br/>works out what to sign"] --> LCD
+        TX --> CORE
+        FLASH[("Encrypted flash<br/>key share, device key, progress")] <--> CORE
+        FUSE["HMAC peripheral<br/>key burned into eFuse"] -. "unlocks" .-> FLASH
+        RNG["Hardware random numbers"] --> CORE
+        CORE <--> WIFI["Wi-Fi"]
+        WIFI --> TX
+    end
+    WIFI <--> R["Relay and<br/>other members"]
+```
+
+### How it joins the group
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Amina's phone
+    participant D as @duka (ESP32)
+    participant G as Rest of the group
+
+    Note over D: Someone gives it a name and a PIN.<br/>It makes its own device key
+    D->>A: Shows its QR code, Amina scans it
+    A->>D: Amina shows hers, its camera scans it
+    Note over A,D: Same safety number on both screens? Press OK
+    Note over D,G: The other members do the same
+
+    D->>G: Round 1 package, over Wi-Fi
+    G->>D: Everyone else's round 1 packages
+    D->>G: A locked package for each member
+    G->>D: Locked packages that only @duka can open
+    Note over D: Works out its own share.<br/>The share never leaves the device
+```
+
+### Approving a payment from the device
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant G as Rest of the group
+    participant D as @duka (ESP32)
+    participant U as Whoever is at the shop
+
+    G->>D: Unsigned transaction
+    D->>D: Reads it and works out what to sign
+    D->>U: Shows the amount, address and fee
+    alt They enter the PIN and press OK
+        U->>D: Approve
+        D->>G: One-time commitment
+        G->>D: The list of commitments
+        D->>D: Checks it's still the same transaction
+        D->>G: Signature share
+    else They press Reject, or nobody is there
+        Note over D,G: The payment can still go out<br/>if enough other members approve
+    end
+```
+
+### Parts
+
+Espressif's [ESP32-S3-EYE](https://github.com/espressif/esp-bsp/tree/master/bsp/esp32_s3_eye) is a good board to start on. It already has a camera, a 240×240 screen, buttons, 8 MB of flash and 8 MB of extra memory, so there's nothing to solder. These are its pins, taken from Espressif's own board files:
+
+| Part | Signal | GPIO |
+|---|---|---|
+| **Camera** (OV2640) | XCLK, PCLK | 15, 13 |
+| | VSYNC, HSYNC | 6, 7 |
+| | D0 to D7 | 11, 9, 8, 10, 12, 18, 17, 16 |
+| | I²C data, clock | 4, 5 |
+| **Screen** (SPI) | Clock, data | 21, 47 |
+| | DC, CS | 43, 44 |
+| | Backlight | 48 |
+| **Buttons** | Four, sharing one analogue pin | 1 |
+| | Boot button | 0 |
+| **USB** | D−, D+ (power and first install) | 19, 20 |
+
+### What the firmware has to get right
+
+- **Ask for a PIN before approving.** Otherwise, anyone who picks the device up has its vote.
+- **Work out what to sign from the payment itself.** If it trusted a summary from another member, its screen would mean nothing.
+- **Turn on secure boot and flash encryption.** Without them, someone holding the device could read the share or swap the firmware.
+- **Wait for real randomness.** The chip's random numbers are only [guaranteed to be truly random](https://docs.espressif.com/projects/esp-idf/en/v5.2.8/esp32s3/api-reference/system/random.html) when Wi-Fi or Bluetooth is on, or when the firmware switches on another source. It must not make any keys before that.
+- **Leave the microphone off.** The ESP32-S3-EYE has one and Jifya doesn't need it. A board made for Jifya should leave it out.
+
+Being online has a price. A device on Wi-Fi can be attacked over the network, which a device that's never connected can't. It isn't a certified secure chip either, so it won't stop a skilled attacker who has it on a workbench. As with a lost phone, that puts one share at risk, and the threshold protects the rest.
+
+We also need to measure how big a group it can handle. The largest groups need more data than its memory can hold at once, so it will probably suit small groups first.
+
+**Other devices:** support for the SoloKeys Solo 2 Hacker, Baochip and similar boards is still at the research stage.
 
 ---
 
-## 16. Threat model (summary)
+## What it can't protect you from
 
-| Attacker has… | Can they move funds? | What they can do | Mitigation |
-|---|---|---|---|
-| One device's DIK (but not unlock) | No | Send forged-looking envelopes as that member; spam proposals | Envelopes don't carry signing power; rate limits; members notice |
-| One fully compromised, unlocked device | No (if `t ≥ 2`) | Approve as that member; see treasury data | Threshold; per-tx policy; anomaly alerts |
-| `t-1` member shares | No | — | That's the threshold |
-| `t` member shares | **Yes** | Anything | Choose `t` wisely; Critical tier hardware; delays for large txs |
-| `t` cloud accounts of Tier-1 members | **Yes** | Restore shares | Cap Tier-1 members at `t-1` (Standard+) |
-| A malicious parser plugin | Possibly | Show one tx, sign another | All-`n` approval for custom plugins; hash pinning; independent parsing; sighash cross-check between devices |
-| A malicious connector plugin | No | Lie about balances, censor broadcast | Separated from parser; multiple connectors |
-| A malicious coordinator / server | No | Delay, drop, leak metadata | Signers verify `SigningPackage` locally; any member can coordinate |
-| Social engineering of device rotation | Possibly, over time | Get a fake "Bob" approved, then repaired | Out-of-band verification, cooldown + veto, `n-1` approvals in Critical |
-| Network attacker | No | Observe traffic timing | Noise encryption; relays see only ciphertext |
-| Nonce reuse bug | **Yes** (that member's share) | Extract a share from two signatures | Nonces in memory only, session-bound, never persisted; fuzz the state machine |
+- **Enough members working together.** If any 3 out of 5 can approve, then any 3 can take the money. Choose your group and your threshold with that in mind.
+- **A phone or ESP32 that's been taken and unlocked.** It can't spend alone, but it can show who's in the group and how much you have.
+- **Spyware.** Secrets have to be decrypted briefly to be used, and spyware on a phone could catch them. That puts one share at risk, not the fund.
+- **People noticing that you talk.** A relay can't read locked messages, but it can see that two phones are in touch, and when. Jifya doesn't hide that.
+- **Losing too many phones.** If fewer members are left than your threshold, nobody can recover the money.
 
----
+## Where things stand
 
-## 17. Roadmap
+**Working**
 
-**Phase 1: core**
-- Generic `treasury-frost` over all four ciphersuites, with `AnyGroup` dispatch.
-- Envelope format, roster, DKG with echo broadcast, signing with independent verification.
-- Desktop client, Noise over libp2p, a single built-in parser for one decentralized finance network (using `frost-secp256k1-tr`), compiled as a component to prove the plugin interface.
+- Key setup and a threshold signature, using test data. A prototype ran both across two devices, and the Rust core has done the same with three simulated members.
+- Encrypting each round 2 package so that only its recipient can open it.
 
-**Phase 2: mobile**
-- Android and iOS clients via UniFFI. StrongBox / Secure Enclave DIKs. Foreground protocol runs.
-- Mailbox + push relay. Invite deep links and QR codes.
-- Device rotation and share repair.
+**In progress**
 
-**Phase 3: networks and backups**
-- Plugin approval flow. Parsers for Ed25519-based decentralized finance networks. Smart-contract account plugin (secp256k1 Schnorr verifier contract) for ECDSA-only networks.
-- Tier 1 and Tier 3 backups via `backup-provider`.
-- Migration wizard.
+- `master` doesn't compile right now. A change to how device keys are shared is only half finished. The last commit from before that change is `2a24e20`, and it needs a newer `fqdn` version than the one it asks for.
+- Finishing the signing flow in the library.
+- The Android app. It's a private prototype for now, and it will be published when it's ready for alpha testing.
 
-**Phase 4: hardware and scale**
-- ESP32 signer firmware with a built-in summary display.
-- Share refresh. ROAST-style coordination for large groups. MLS for async messaging.
+**Next**
 
----
+1. Bitcoin support with Taproot (`frost-secp256k1-tr`). The code only supports Ed25519 today, so **it can't sign a Bitcoin transaction yet**.
+2. The echo step, QR verification, new phones and rebuilding a lost share.
+3. An Android alpha, then iPhone.
+4. Fuzzing, Lean proofs for the most sensitive rules, and an outside security review.
+5. ESP32 firmware, so a device can join a group as a member.
 
-## 18. Open questions
+The project used to be called Auth-F, so you'll still see the old name in the repository for a while. The [design notes](docs/design.md) go into more depth on plugins, backups, policies and the threat model.
 
-1. **Multiple devices per member.** Should Alice be able to sign from her phone *or* her laptop? Options: give each device its own FROST share (which changes `n` and makes the threshold mean "devices" not "people"), or use a nested 1-of-2 inside Alice's slot (complex). v1 says one device per member per group.
-2. **Username uniqueness across groups.** Usernames are per group today. Do we want a global namespace? It would need a registry, which is a server or a blockchain, and that's a lot to take on.
-3. **Plugin distribution.** A signed index on a website? Content-addressed via IPFS? Peer-to-peer within the group (one member uploads, others fetch from them by hash)? The last fits the philosophy best.
-4. **Proposal privacy.** Do all `n` members see every proposal, or only those asked to sign? Default: all members see everything. That's the point of a shared treasury.
-5. **Legal and regulatory.** Depending on jurisdiction, software that coordinates group custody may draw regulatory attention, especially the server variant if we operate it. This needs a lawyer before any hosted offering.
+## Licence
+
+[AGPL-3.0](LICENSE). You're free to use, study, change and share it. If you run a changed version as a service, you have to share your changes too.
