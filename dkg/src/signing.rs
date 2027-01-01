@@ -290,7 +290,7 @@ impl<C: Ciphersuite, KV: FrostDkgStorage, N: FrostAuthenticatedChannel> DkgState
 
             let signing_package = frost_core::SigningPackage::new(
                 commitments_map,
-                stored_event.event.event_hash().as_bytes(),
+                &stored_event.event.message_to_sign(),
             );
 
             // Every member needs this to join the signature shares later, even

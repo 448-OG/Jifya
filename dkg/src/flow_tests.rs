@@ -15,7 +15,10 @@ use frost_dkg_types::{
 };
 use frost_ed25519::Ed25519Sha512;
 
-use crate::sanity_checks::{ClientMemNetwork, ClientStorage, FrostEd25519DkgHandler, RemoteServer};
+use crate::{
+    memory::{ClientMemNetwork, ClientStorage, RemoteServer},
+    sanity_checks::FrostEd25519DkgHandler,
+};
 
 const NAMES: [&str; 5] = ["amina", "baraka", "neema", "juma", "zawadi"];
 

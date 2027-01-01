@@ -1,0 +1,18 @@
+[package]
+name = "regtest"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+frost-dkg-ops = { workspace = true, features = ["memory"] }
+frost-dkg-types = { workspace = true, features = ["full"] }
+frost-secp256k1-tr.workspace = true
+bitcoin = { version = "=0.32.103", features = ["rand-std", "serde"] }
+jsonrpc = { version = "=0.21.1", default-features = false, features = [
+    "bitreq_http",
+] }
+serde_json = "1"
+smol.workspace = true

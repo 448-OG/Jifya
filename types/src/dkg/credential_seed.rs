@@ -218,6 +218,8 @@ pub enum FrostCiphersuite {
     #[default]
     UNSPECIFIED = 0,
     FROST_ED25519_SHA512_V1 = 1,
+    /// Bitcoin Taproot
+    FROST_SECP256K1_SHA256_TR_V1 = 2,
 }
 
 impl FrostCiphersuite {
@@ -227,16 +229,22 @@ impl FrostCiphersuite {
     pub const FROST_ED25519_SHA512_V1_STR: &str = "FROST-ED25519-SHA512-v1";
     pub const FROST_ED25519_SHA512_V1_BYTES: &[u8] = Self::FROST_ED25519_SHA512_V1_STR.as_bytes();
 
+    pub const FROST_SECP256K1_SHA256_TR_V1_STR: &str = "FROST-secp256k1-SHA256-TR-v1";
+    pub const FROST_SECP256K1_SHA256_TR_V1_BYTES: &[u8] =
+        Self::FROST_SECP256K1_SHA256_TR_V1_STR.as_bytes();
+
     pub const fn context_str(&self) -> &'static str {
         match self {
             Self::UNSPECIFIED => Self::UNSPECIFIED_STR,
             Self::FROST_ED25519_SHA512_V1 => Self::FROST_ED25519_SHA512_V1_STR,
+            Self::FROST_SECP256K1_SHA256_TR_V1 => Self::FROST_SECP256K1_SHA256_TR_V1_STR,
         }
     }
 
     pub const fn from_context_str(context_str: &str) -> Self {
         match context_str.as_bytes() {
             Self::FROST_ED25519_SHA512_V1_BYTES => Self::FROST_ED25519_SHA512_V1,
+            Self::FROST_SECP256K1_SHA256_TR_V1_BYTES => Self::FROST_SECP256K1_SHA256_TR_V1,
             _ => Self::UNSPECIFIED,
         }
     }
@@ -259,6 +267,7 @@ impl From<u8> for FrostCiphersuite {
         match identifier_byte {
             0 => Self::UNSPECIFIED,
             1 => Self::FROST_ED25519_SHA512_V1,
+            2 => Self::FROST_SECP256K1_SHA256_TR_V1,
             _ => Self::UNSPECIFIED,
         }
     }

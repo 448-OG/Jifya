@@ -205,6 +205,7 @@ pub struct FrostSigningEvent {
     rejected: Vec<SignalAcknowledgement>,
     signers: FrostMessageSigners,
     event_hash: FrostEventHash,
+    payment_hash: Option<[u8; 32]>,
     compiled_at: Tai64NTimestamp,
     sld_tld: SldTld,
 }
@@ -227,6 +228,7 @@ impl FrostSigningEvent {
             rejected: Vec::default(),
             signers,
             event_hash: FrostEventHash::default(),
+            payment_hash: None,
             compiled_at: Tai64NTimestamp::new_epoch(),
             sld_tld,
         };
@@ -262,6 +264,28 @@ impl FrostSigningEvent {
         self.set_event_hash()
     }
 
+    /// Makes the group sign the hash of a payment instead of the hash of this event.
+    ///
+    /// Networks like Bitcoin decide which 32 bytes have to be signed. A hash says
+    /// nothing about what it pays, so every phone has to work it out again from
+    /// the payment before its owner approves. Never trust the one in the event.
+    pub fn set_payment_hash(mut self, payment_hash: [u8; 32]) -> Self {
+        self.payment_hash.replace(payment_hash);
+
+        self.set_event_hash()
+    }
+
+    pub fn payment_hash(&self) -> Option<[u8; 32]> {
+        self.payment_hash
+    }
+
+    /// The bytes the group signs: the payment hash if there is one, otherwise the
+    /// hash of this event
+    pub fn message_to_sign(&self) -> [u8; 32] {
+        self.payment_hash
+            .unwrap_or_else(|| *self.event_hash().as_bytes())
+    }
+
     pub fn signers(&self) -> &FrostMessageSigners {
         &self.signers
     }
@@ -277,7 +301,7 @@ impl FrostSigningEvent {
     /// forwarded by the relay to each is the same.
     ///
     /// signal timestamp.as_bytes() || metadata.hash() || origin.hash_preimage() ||
-    /// || signers (sorted credential type+seed)
+    /// || signers (sorted credential type+seed) || payment hash, if there is one
     pub fn event_hash(&self) -> FrostEventHash {
         let mut hasher = blake3::Hasher::new();
         hasher
@@ -287,6 +311,9 @@ impl FrostSigningEvent {
         self.signers.0.iter().for_each(|credential| {
             hasher.update(credential.as_bytes());
         });
+        if let Some(payment_hash) = self.payment_hash {
+            hasher.update(b"payment-hash").update(&payment_hash);
+        }
 
         FrostEventHash::pre_hashed(hasher.finalize())
     }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["dkg", "store", "types"]
+members = ["dkg", "store", "tests/regtest", "types"]
 resolver = "3"
 
 [workspace.package]
@@ -35,6 +35,7 @@ redb = "=4.1.0"
 frost-ed25519 = { version = "=3.0.0", default-features = false, features = [
     "serialization",
 ] }
+frost-secp256k1-tr = "=3.0.0"
 frost-core = { version = "=3.0.0", default-features = false, features = [
     "internals",
     "serialization",

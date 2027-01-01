@@ -12,6 +12,8 @@ categories.workspace = true
 keywords.workspace = true
 
 [features]
+# Storage and a relay that only live in memory, for tests and demos
+memory = ["dep:async-dup", "dep:async-lock"]
 
 [dependencies]
 frost-dkg-types = { workspace = true, features = ["full"] }
@@ -21,6 +23,8 @@ frost-core = { workspace = true, default-features = false, features = [
     "serialization",
 ] }
 redb = { workspace = true, optional = true }
+async-dup = { workspace = true, optional = true }
+async-lock = { workspace = true, optional = true }
 
 
 bitcode = { workspace = true, features = ["serde"] }

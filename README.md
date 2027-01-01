@@ -18,7 +18,102 @@ There are no recovery words to write down and no special device to buy. It works
 > [!WARNING]
 > Jifya is an early prototype and nobody has audited it. **Please don't put real money in it.** The app screens on this page are designs, not screenshots. [Where things stand](#where-things-stand) says what works today.
 
-**On this page:** [How it works](#how-it-works) · [What it looks like](#what-it-looks-like) · [Knowing who is who](#knowing-who-is-who) · [Bitcoin-backed assets](#bitcoin-backed-assets) · [Architecture](#architecture) · [ESP32 members](#esp32-members) · [What it can't protect you from](#what-it-cant-protect-you-from) · [Where things stand](#where-things-stand)
+**On this page:** 
+
+- [Try it yourself](#try-it-yourself)
+- [How it works](#how-it-works) 
+-  [What it looks like](#what-it-looks-like) 
+- [Knowing who is who](#knowing-who-is-who) 
+- [Bitcoin-backed assets](#bitcoin-backed-assets) 
+- [Architecture](#architecture) 
+- [ESP32 members](#esp32-members) 
+- [What it can't protect you from](#what-it-cant-protect-you-from) 
+- [Where things stand](#where-things-stand)
+
+---
+
+## Try it yourself
+
+You can watch a Jifya group make a Bitcoin payment on your own computer. Five members make a key together, two of them try to spend and can't, then three approve and the payment goes through.
+
+It runs on *regtest*, a private Bitcoin network that only exists on your machine. The coins are pretend, there's no blockchain to download, and nothing can go wrong with real money.
+
+**You'll need** a recent version of [Rust](https://rustup.rs), a C compiler, and [Bitcoin Core](https://bitcoincore.org/en/download/).
+
+**1. Get the code**
+
+```
+git clone https://github.com/448-OG/Jifya
+```
+
+**2. Start your own Bitcoin network**
+
+Make a folder for it:
+
+```
+mkdir ~/btc-dev
+```
+
+Save this one line in that folder, in a file called `bitcoin.conf`:
+
+```ini
+regtest=1
+```
+
+Then start it:
+
+```
+cd ~/btc-dev
+bitcoind -datadir=. -daemonwait
+```
+
+**3. Let the group pay someone**
+
+Go back to the `Jifya` folder you cloned, and run:
+
+```
+cargo run -p regtest
+```
+
+The first time takes a few minutes, because everything has to be built. Then you should see something like this:
+
+```text
+Five members set up a key with Jifya. Any 3 can approve.
+Treasury: bcrt1ptkev5zg3h0td...
+
+Two members approve:
+  amina approved
+  baraka approved
+Not sent: 2 approved, but 3 are needed
+
+Three members approve:
+  baraka approved
+  neema approved
+  zawadi approved
+
+Bitcoin accepted it: 8c94dc4e2b980c8a...
+The shop has 0.10000000 BTC
+```
+
+That last part is a real Bitcoin node checking the group's signature and accepting it. As far as it can tell, one person signed.
+
+All five members run inside one program here, so it shows that the key and the approvals work, not that the app is finished. If you'd like to read along, start with [`main.rs`](tests/regtest/src/main.rs), then [`group.rs`](tests/regtest/src/group.rs).
+
+**When you're done,** stop the network:
+
+```
+cd ~/btc-dev
+bitcoin-cli -datadir=. stop
+```
+
+<details>
+<summary><b>If something goes wrong</b></summary>
+
+- **"bitcoind isn't running":** start it again with step 2. If your network lives in another folder, put its full path in an environment variable called `BTC_DEV_DIR`.
+- **"the coin is too small":** mining rewards shrink quickly on regtest, so this happens after a dozen or so runs. Stop the network, delete the `regtest` folder inside `btc-dev`, and start it again.
+- **You don't want to install Bitcoin Core:** run `cargo test -p regtest` instead. It checks the group's signature the way Bitcoin would, without a node.
+
+</details>
 
 ---
 
@@ -166,7 +261,7 @@ An asset can only be held by a group key if its network accepts the kind of sign
 
 | Kind | Used for | In the code today |
 |---|---|---|
-| **secp256k1**, the Taproot kind | Bitcoin, Cashu and most networks built on Bitcoin | Next |
+| **secp256k1**, the Taproot kind | Bitcoin, Cashu and most networks built on Bitcoin | Yes |
 | **secp256k1**, general | Smart contracts that check it | Planned |
 | **Ed25519** | Networks whose accounts use Ed25519, including one you build | Yes |
 | **P-256** | Networks and systems that agree to check it | Planned |
@@ -527,8 +622,9 @@ We also need to measure how big a group it can handle. The largest groups need m
 - Encrypting each round 2 package so that only its recipient can open it.
 - Signing every key setup message with the sender's device key, so a relay can't change one without being noticed.
 - Key setup when people are away: messages can arrive late, twice or out of order.
+- A Bitcoin payment approved by 3 of 5 simulated members, accepted by a real Bitcoin node on a private test network. [Try it yourself](#try-it-yourself).
 
-You can run all of this yourself with `cargo test --workspace`.
+To run all the tests, use `cargo test --workspace`. They don't need a Bitcoin node.
 
 **In progress**
 
@@ -536,7 +632,7 @@ You can run all of this yourself with `cargo test --workspace`.
 
 **Next**
 
-1. The Taproot kind of signature (`frost-secp256k1-tr`). The code only supports Ed25519 today, so **it can't sign a Bitcoin payment yet**.
+1. Bitcoin payments in the app, and a first group payment on a public test network. Today they only work in the test above, so **the app can't pay with Bitcoin yet**.
 2. The extension sandbox, with Bitcoin as the first extension.
 3. The echo step, QR verification, new phones and rebuilding a lost share.
 4. An Android alpha, then iPhone.
